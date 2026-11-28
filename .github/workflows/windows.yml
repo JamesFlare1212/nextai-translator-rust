@@ -115,5 +115,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          gh release create "$RELEASE_TAG" release-assets/*.exe --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$RELEASE_TAG" --draft
+          notes=(--generate-notes)
+          if gh api "repos/$GITHUB_REPOSITORY/contents/docs/releases/$RELEASE_TAG.md?ref=$RELEASE_TAG" -H "Accept: application/vnd.github.raw+json" > release-notes.md; then
+            notes=(--notes-file release-notes.md)
+          fi
+          gh release create "$RELEASE_TAG" release-assets/*.exe --repo "$GITHUB_REPOSITORY" --verify-tag "${notes[@]}" --title "$RELEASE_TAG" --draft
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false

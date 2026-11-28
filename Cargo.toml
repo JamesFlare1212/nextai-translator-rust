@@ -1,6 +1,6 @@
 [package]
 name = "nextai-translator"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 publish = false
 description = "Translation-only NextAI desktop client for Windows"
@@ -10,6 +10,7 @@ license = "AGPL-3.0-only"
 async-channel = "2"
 async-openai = { version = "0.43", default-features = false, features = ["chat-completion", "responses", "middleware"] }
 bytes = "1"
+flate2 = "1"
 http = "1"
 tower = { version = "0.5", features = ["util"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }

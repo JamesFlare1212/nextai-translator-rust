@@ -3,7 +3,7 @@ mod language;
 mod preferences;
 mod typography;
 mod updates;
-use language::{AUTO, CHINESE, ENGLISH, LANGUAGES, Language, automatic_target, detect, language};
+use language::{AUTO, CHINESE, ENGLISH, LANGUAGES, Language, automatic_target, language};
 
 use crate::{
     config,
@@ -320,6 +320,10 @@ impl Translator {
         cx.notify();
     }
 
+    fn classify(&self, text: &str) -> language::Decision {
+        language::classify(text, &self.preferences.source, &self.preferences.target)
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
         if text.trim().is_empty() {
@@ -331,13 +335,19 @@ impl Translator {
             .selected_value()
             .copied()
             .unwrap_or(AUTO.0);
-        let detected = if self.auto_source {
-            let detected = detect(&text);
-            select(&self.source, detected.unwrap_or(AUTO.0), window, cx);
-            detected
+        let decision = if self.auto_source {
+            let decision = self.classify(&text);
+            select(
+                &self.source,
+                decision.source().unwrap_or(AUTO.0),
+                window,
+                cx,
+            );
+            decision
         } else {
-            Some(source)
+            language::Decision::Detected(source)
         };
+        let detected = decision.source();
         let target = if self.manual_target {
             self.target
                 .read(cx)
@@ -345,11 +355,16 @@ impl Translator {
                 .copied()
                 .unwrap_or(CHINESE)
         } else {
-            let target = automatic_target(
-                detected,
-                language(&self.preferences.target).map_or(CHINESE, |l| l.0),
-                language(&self.preferences.source).map_or(ENGLISH, |l| l.0),
-            );
+            let preferred = language(&self.preferences.target).map_or(CHINESE, |l| l.0);
+            let target = if decision == language::Decision::PreferTarget {
+                preferred
+            } else {
+                automatic_target(
+                    detected,
+                    preferred,
+                    language(&self.preferences.source).map_or(ENGLISH, |l| l.0),
+                )
+            };
             select(&self.target, target, window, cx);
             target
         };
@@ -520,7 +535,7 @@ impl Translator {
         } else if translated_current {
             self.request.as_ref().and_then(|r| r.detected)
         } else {
-            detect(&text)
+            self.classify(&text).source()
         };
         let Some(target) = reverse else {
             self.notice = Some("请先选择原文语言，再交换方向。".into());
@@ -677,7 +692,7 @@ impl Translator {
         self.manual_target = true;
         self.auto_source = source == AUTO.0;
         let detected = if source == AUTO.0 {
-            detect(&entry.original)
+            self.classify(&entry.original).source()
         } else {
             Some(source)
         };
@@ -1196,7 +1211,8 @@ mod interaction_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{CHINESE, ENGLISH, LANGUAGES, automatic_target, detect, language};
+    use super::language::detect;
+    use super::{CHINESE, ENGLISH, LANGUAGES, automatic_target, language};
     #[test]
     fn languages_match_their_reverse_and_auto_directions() {
         for lang in LANGUAGES {

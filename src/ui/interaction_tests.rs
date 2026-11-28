@@ -40,6 +40,30 @@ fn compose_clear_and_cancel_settings_at_minimum_size(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn near_tied_word_uses_configured_target_unless_manually_overridden(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_window(cx);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        view.update(cx, |v, _| v.settings.endpoint = "not a URL".into());
+        w.input("HTTP", cx);
+        w.render_frame(cx);
+        w.click("translate", cx);
+        let request = view.read(cx).request.as_ref().unwrap();
+        assert_eq!(
+            (request.source, request.target),
+            (super::AUTO.0, super::CHINESE)
+        );
+        view.update(cx, |v, cx| {
+            super::select(&v.target, "French", w, cx);
+            v.manual_target = true;
+            v.submit(w, cx);
+            assert_eq!(v.request.as_ref().unwrap().target, "French");
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn source_viewport_fills_the_frame_and_keeps_the_last_line_visible(cx: &mut TestAppContext) {
     let (handle, view) = open_test_window(cx);
     cx.update_window(handle, |_, w, cx| {

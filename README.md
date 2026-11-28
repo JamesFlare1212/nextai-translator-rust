@@ -13,7 +13,7 @@
 ## 使用
 
 1. 打开设置（`Ctrl+,`），填写 API 密钥、选择协议和模型并保存。默认服务为 `https://new-api.jamesflare.com`，默认模型为 `gpt-6-luna`；也支持其他 OpenAI 兼容服务和自定义模型。
-2. 输入原文，按 **Enter** 或点击「翻译」；**Shift+Enter** 换行。默认自动识别语言：中文译成英文，其他语言译成设置中的目标语言。顶部可手动选择语言。
+2. 输入原文，按 **Enter** 或点击「翻译」；**Shift+Enter** 换行。默认自动识别语言：原文与设置中的目标语言相同时反向翻译，否则译成设置中的目标语言。对于词表覆盖的拉丁字母单词，使用离线词频，默认来源和目标语言各加 1 分；若这两种语言排前两名且相差不超过 0.5 分，按设置的目标语言翻译，不强行指定原文语言。顶部手动选择优先。
 3. 译文流式显示；单词释义使用 [Comrak](https://github.com/kivikakk/comrak) 排版 Markdown，支持紧邻中文标点的加粗文本，整段复制保留模型返回的文本。可停止、重试或交换翻译方向；拖动分隔线调整编辑区。右下角可恢复或清空历史。
 
 设置中可调整语言、外观、字体和字号。不同提供商的配置分别保存；思考模型是否可用取决于服务和模型，思考过程不会显示为译文。
@@ -51,6 +51,6 @@ cargo test --locked --release new_api_gpt_6_luna -- --ignored
 
 ## 来源
 
-界面、语言选项、操作、简繁体识别字符表和图标参照上游 [`3621e59`](https://github.com/nextai-translator/nextai-translator/tree/3621e591681de518718cc5bc9a1acf18ecd74b16)。本项目是独立定制版本，采用 [AGPL-3.0](LICENSE)。
+界面、语言选项、操作、简繁体识别字符表和图标参照上游 [`3621e59`](https://github.com/nextai-translator/nextai-translator/tree/3621e591681de518718cc5bc9a1acf18ecd74b16)。离线词频数据来自 [wordfreq 3.1.1](assets/wordfreq/NOTICE.md)，按 CC BY-SA 4.0 分发。本项目是独立定制版本，采用 [AGPL-3.0](LICENSE)。
 
 本项目固定使用[修补版 `gpui-component 0.11.0` 源码](https://github.com/JamesFlare1212/nextai-translator-rust/tree/6fcde9aa48f11737d4a613a7bc3f320f32f98c1a/vendor/gpui-component)（[Apache-2.0 许可证](docs/gpui-component-LICENSE.txt)）。两处修补让下拉菜单面板与列表项的圆角同心，并让复制按钮在显示成功勾号时仍可连续复制。先运行 `cargo fetch --locked` 预取依赖，之后可用 `cargo build --locked --offline` 离线编译。

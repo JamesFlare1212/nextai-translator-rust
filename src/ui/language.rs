@@ -1,3 +1,6 @@
+mod wordfreq;
+pub(super) use wordfreq::{Decision, classify};
+
 use gpui_kit::{SharedString, component::select::SelectItem};
 use std::{collections::HashMap, sync::LazyLock};
 use unicode_script::{Script, UnicodeScript};
