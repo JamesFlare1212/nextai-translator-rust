@@ -1,190 +1,322 @@
 use super::{
-    INCOMPLETE, MALFORMED, MAX_RESPONSE, PROVIDER_ERROR, Recovery, Settings, TOO_LARGE,
-    check_cancel, responses::Responses,
+    INCOMPLETE, MALFORMED, Recovery, check_cancel,
+    errors::user_message,
+    translation::{Output, finish_reply},
 };
-use async_openai::types::responses::{
-    CreateResponse, ResponseStreamEvent as Event,
-    websocket::{
-        ResponsesClientEvent, ResponsesClientEventResponseCreate, ResponsesServerEvent as Ws,
+use rig::{
+    completion::CompletionRequest,
+    driver::Model,
+    error::ProviderError,
+    http_client,
+    providers::openai::responses_api::{
+        streaming::{ResponsesEvent, classify_responses_payload},
+        wire::Responses,
+    },
+    wasm_compat::WasmBoxedFuture,
+    wire::WireEvent,
+    ws_client::{
+        BoxedWebSocketConnection, CloseFrame, ConnectOptions, Frame, WebSocketClientExt,
+        WebSocketConnection,
     },
 };
-use futures_util::{SinkExt, StreamExt};
-use reqwest::Url;
-use std::{io::ErrorKind, time::Duration};
-use tokio::{sync::watch, time::timeout};
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{
-        Error, Message, client::IntoClientRequest, error::ProtocolError, http::header,
-        protocol::WebSocketConfig,
-    },
+use rig_tungstenite::TungsteniteClient;
+use std::time::Duration;
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
 };
 
-fn stream_event(event: Ws) -> Result<Option<Event>, String> {
-    Ok(Some(match event {
-        Ws::ResponseOutputTextDelta(e) => Event::ResponseOutputTextDelta(e.event),
-        Ws::ResponseRefusalDelta(e) => Event::ResponseRefusalDelta(e.event),
-        Ws::ResponseRefusalDone(e) => Event::ResponseRefusalDone(e.event),
-        Ws::ResponseContentPartAdded(e) => Event::ResponseContentPartAdded(e.event),
-        Ws::ResponseContentPartDone(e) => Event::ResponseContentPartDone(e.event),
-        Ws::ResponseOutputItemAdded(e) => Event::ResponseOutputItemAdded(e.event),
-        Ws::ResponseOutputItemDone(e) => Event::ResponseOutputItemDone(e.event),
-        Ws::ResponseIncomplete(e) => Event::ResponseIncomplete(e.event),
-        Ws::ResponseFailed(e) => Event::ResponseFailed(e.event),
-        Ws::ResponseCompleted(e) => Event::ResponseCompleted(e.event),
-        Ws::Error(e) => {
-            return Err(match e.status {
-                Some(status @ 400..=599) => format!("WebSocket 服务返回错误（{status}）。"),
-                _ => PROVIDER_ERROR.into(),
-            });
-        }
-        Ws::SteerFailed(_) => return Err(PROVIDER_ERROR.into()),
-        _ => return Ok(None),
-    }))
-}
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn interrupted(recovery: &mut Recovery, message: &str) -> String {
-    *recovery = Recovery::Interrupted;
-    message.into()
-}
-
-fn socket_error(error: Error, recovery: &mut Recovery) -> String {
-    match error {
-        Error::Http(r) => format!(
+fn session_error(error: ProviderError, recovery: &mut Recovery) -> String {
+    if let Some(status) = error.provider_response_status() {
+        return format!(
             "WebSocket 握手失败（HTTP {}），请检查服务是否支持 Responses WebSocket 及密钥权限。",
-            r.status().as_u16()
-        ),
-        Error::Capacity(_) => TOO_LARGE.into(),
-        Error::ConnectionClosed => INCOMPLETE.into(),
-        Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
-            interrupted(recovery, INCOMPLETE)
-        }
-        Error::Io(e)
+            status.as_u16()
+        );
+    }
+    if let ProviderError::Http(http) = &error
+        && http.is_transient()
+    {
+        *recovery = Recovery::Interrupted;
+        return INCOMPLETE.into();
+    }
+    if matches!(error, ProviderError::Stalled(_)) {
+        *recovery = Recovery::Interrupted;
+    }
+    user_message(error, recovery, MALFORMED)
+}
+
+#[derive(Clone)]
+struct ProgressClient(mpsc::Sender<String>);
+
+impl WebSocketClientExt for ProgressClient {
+    async fn connect(
+        &self,
+        request: http_client::Request<http_client::NoBody>,
+        options: ConnectOptions,
+    ) -> http_client::Result<BoxedWebSocketConnection> {
+        let socket = TungsteniteClient::new().connect(request, options).await?;
+        Ok(Box::new(ProgressConnection {
+            socket,
+            progress: self.0.clone(),
+        }))
+    }
+}
+
+struct ProgressConnection {
+    socket: BoxedWebSocketConnection,
+    progress: mpsc::Sender<String>,
+}
+
+fn visible_delta(frame: &Frame) -> Option<String> {
+    let payload = match frame {
+        Frame::Text(text) => text,
+        Frame::Binary(bytes) => std::str::from_utf8(bytes).ok()?,
+        _ => return None,
+    };
+    match classify_responses_payload(payload) {
+        WireEvent::Known(ResponsesEvent::Frame { kind, frame, .. })
             if matches!(
-                e.kind(),
-                ErrorKind::ConnectionRefused
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::BrokenPipe
-                    | ErrorKind::UnexpectedEof
-                    | ErrorKind::NotConnected
-                    | ErrorKind::TimedOut
-                    | ErrorKind::NetworkDown
-                    | ErrorKind::NetworkUnreachable
-                    | ErrorKind::HostUnreachable
+                kind.as_str(),
+                "response.output_text.delta" | "response.refusal.delta"
             ) =>
         {
-            interrupted(recovery, INCOMPLETE)
+            frame
+                .get("delta")?
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
         }
-        _ => "WebSocket 协议或安全连接出错。".into(),
+        _ => None,
+    }
+}
+
+impl WebSocketConnection for ProgressConnection {
+    fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, http_client::Result<()>> {
+        Box::pin(async move {
+            timeout(SEND_TIMEOUT, self.socket.send(frame))
+                .await
+                .map_err(http_client::Error::transient)?
+        })
+    }
+
+    fn recv(&mut self) -> WasmBoxedFuture<'_, http_client::Result<Option<Frame>>> {
+        Box::pin(async move {
+            let frame = self.socket.recv().await?;
+            if let Some(delta) = frame.as_ref().and_then(visible_delta) {
+                let _ = self.progress.send(delta).await;
+            }
+            Ok(frame)
+        })
+    }
+
+    fn close(&mut self, frame: Option<CloseFrame>) -> WasmBoxedFuture<'_, http_client::Result<()>> {
+        self.socket.close(frame)
     }
 }
 
 pub(super) async fn translate(
-    mut url: Url,
-    settings: &Settings,
-    body: CreateResponse,
+    wire: Responses,
+    body: CompletionRequest,
     cancel: &watch::Receiver<bool>,
-    mut emit: impl FnMut(&str) -> Result<(), String>,
+    mut emit: impl FnMut(Output<'_>) -> Result<(), String>,
     recovery: &mut Recovery,
 ) -> Result<(), String> {
     check_cancel(cancel)?;
-    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-    url.set_scheme(scheme).map_err(|_| "WebSocket 地址无效。")?;
-    let mut request = url
-        .as_str()
-        .into_client_request()
-        .map_err(|_| "WebSocket 地址无效。")?;
-    if !settings.api_key.trim().is_empty() {
-        let mut token = format!("Bearer {}", settings.api_key.trim())
-            .parse::<header::HeaderValue>()
-            .map_err(|_| "API 密钥无效。")?;
-        token.set_sensitive(true);
-        request.headers_mut().insert(header::AUTHORIZATION, token);
-    }
-
-    let create = ResponsesClientEvent::Create(Box::new(ResponsesClientEventResponseCreate {
-        response: body,
-        ..Default::default()
-    }));
-    let payload = serde_json::to_string(&create).map_err(|_| MALFORMED)?;
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_RESPONSE))
-        .max_frame_size(Some(MAX_RESPONSE));
-    let (mut socket, _) = timeout(
-        Duration::from_secs(15),
-        connect_async_with_config(request, Some(config), false),
-    )
-    .await
-    .map_err(|_| interrupted(recovery, "WebSocket 连接超时。"))?
-    .map_err(|e| socket_error(e, recovery))?;
-    timeout(Duration::from_secs(15), socket.send(Message::text(payload)))
+    let (progress, mut deltas) = mpsc::channel(1);
+    let mut session = Model::new(wire, ())
+        .responses_websocket()
+        .connect_timeout(SEND_TIMEOUT)
+        .event_timeout(Duration::from_secs(120))
+        .connect_with(&ProgressClient(progress))
         .await
-        .map_err(|_| interrupted(recovery, "WebSocket 发送超时。"))?
-        .map_err(|e| socket_error(e, recovery))?;
-
-    let mut responses = Responses::default();
-    let mut size = 0;
-    loop {
-        let msg = timeout(Duration::from_secs(120), socket.next())
-            .await
-            .map_err(|_| interrupted(recovery, "译文流长时间没有响应。"))?
-            .ok_or(INCOMPLETE)?
-            .map_err(|e| socket_error(e, recovery))?;
-        check_cancel(cancel)?;
-        match msg {
-            Message::Text(data) => {
-                if data.len() > MAX_RESPONSE - size {
-                    return Err(TOO_LARGE.into());
-                }
-                size += data.len();
-                let event = serde_json::from_str(&data).map_err(|_| MALFORMED)?;
-                if let Some(event) = stream_event(event)?
-                    && responses.event(event, &mut emit)?
-                {
-                    return Ok(());
-                }
-            }
-            Message::Close(_) => return Err(INCOMPLETE.into()),
-            Message::Ping(_) | Message::Pong(_) => continue,
-            _ => return Err(MALFORMED.into()),
+        .map_err(|e| session_error(e, recovery))?;
+    let complete = async move {
+        let reply = session.completion(body).await;
+        let _ = timeout(SEND_TIMEOUT, session.close()).await;
+        Ok(reply)
+    };
+    let display = async {
+        while let Some(delta) = deltas.recv().await {
+            check_cancel(cancel)?;
+            emit(Output::Append(&delta))?;
         }
-    }
+        Ok::<_, String>(())
+    };
+    let (reply, ()) = tokio::try_join!(complete, display)?;
+    check_cancel(cancel)?;
+    finish_reply(reply.map_err(|e| session_error(e, recovery))?, emit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{ApiMode, CANCELLED, Settings, translate_with_recovery};
+    use rig_tungstenite::tokio_tungstenite::tungstenite::{
+        Error, Message, accept, accept_hdr,
+        handshake::server::{Request, Response},
+    };
+    use serde_json::json;
+    use std::{net::TcpListener, sync::mpsc, thread};
 
     #[test]
-    fn server_errors_do_not_reveal_arbitrary_fields() {
-        let server_error = serde_json::from_str(
-            r#"{"type":"error","status":503,"error":{"message":"sensitive","code":"sensitive"}}"#,
-        )
-        .unwrap();
-        let message = stream_event(server_error).unwrap_err();
-        assert!(message.contains("503"));
-        assert!(!message.contains("sensitive"));
+    fn ws_progress_precedes_done_and_handshake_keeps_validated_query() {
+        assert_ws_progress(
+            "response.output_text.delta",
+            json!({"type":"output_text","text":"final"}),
+        );
+        assert_ws_progress(
+            "response.refusal.delta",
+            json!({"type":"refusal","refusal":"final"}),
+        );
     }
 
     #[test]
-    fn transport_loss_is_distinct_from_a_clean_close_or_protocol_error() {
-        for (err, retry) in [
-            (Error::ConnectionClosed, false),
-            (
-                Error::Protocol(ProtocolError::UnmaskedFrameFromClient),
-                false,
+    fn ws_does_not_forward_credentials_on_a_redirect() {
+        let from = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("ws://{}/elsewhere", to.local_addr().unwrap());
+        let settings = Settings {
+            endpoint: format!("http://{}", from.local_addr().unwrap()),
+            api_mode: ApiMode::ResponsesWs,
+            api_key: "private-test-key".into(),
+            ..Default::default()
+        };
+        let server = thread::spawn(move || {
+            #[expect(
+                clippy::result_large_err,
+                reason = "tungstenite fixes the callback error type"
+            )]
+            let handshake = accept_hdr(from.accept().unwrap().0, |r: &Request, _: Response| {
+                assert_eq!(r.headers()["authorization"], "Bearer private-test-key");
+                Err(http::Response::builder()
+                    .status(307)
+                    .header("Location", location)
+                    .body(Some("private-test-key".into()))
+                    .unwrap())
+            });
+            assert!(handshake.is_err());
+        });
+        let result = translate_with_recovery(
+            &settings,
+            "English",
+            "German",
+            "A sentence.",
+            &watch::channel(false).1,
+            |_| panic!("unexpected progress or replay"),
+        );
+        server.join().unwrap();
+        let message = result.unwrap_err();
+        assert!(message.contains("307"));
+        assert!(!message.contains("private-test-key"));
+        to.set_nonblocking(true).unwrap();
+        assert_eq!(
+            to.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn ws_cancel_drops_the_in_flight_turn_without_waiting_for_done() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let settings = Settings {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            api_mode: ApiMode::ResponsesWs,
+            ..Default::default()
+        };
+        let (stop, cancel) = watch::channel(false);
+        let server = thread::spawn(move || {
+            let socket = listener.accept().unwrap().0;
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut ws = accept(socket).unwrap();
+            ws.read().unwrap();
+            ws.send(Message::text(
+                r#"{"type":"response.output_text.delta","delta":"partial"}"#,
+            ))
+            .unwrap();
+            if let Err(Error::Io(e)) = ws.read() {
+                assert!(!matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ));
+            }
+        });
+        let mut text = String::new();
+        let result = translate_with_recovery(
+            &settings,
+            "English",
+            "German",
+            "A sentence.",
+            &cancel,
+            |event| {
+                let Output::Append(delta) = event else {
+                    panic!("unexpected update after cancellation")
+                };
+                text.push_str(delta);
+                stop.send(true).unwrap();
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(text, "partial");
+    }
+
+    fn assert_ws_progress(kind: &'static str, part: serde_json::Value) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let settings = Settings {
+            endpoint: format!(
+                "http://{}/gateway/v2/responses?region=eu%2Fwest&x=2",
+                listener.local_addr().unwrap()
             ),
-            (Error::Io(ErrorKind::InvalidData.into()), false),
-            (
-                Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
-                true,
-            ),
-            (Error::Io(ErrorKind::ConnectionReset.into()), true),
-        ] {
-            let mut recovery = Recovery::None;
-            let _ = socket_error(err, &mut recovery);
-            assert_eq!(recovery == Recovery::Interrupted, retry);
-        }
+            api_mode: ApiMode::ResponsesWs,
+            ..Default::default()
+        };
+        let (ack, seen) = mpsc::channel();
+        let server = thread::spawn(move || {
+            #[expect(
+                clippy::result_large_err,
+                reason = "tungstenite fixes the callback error type"
+            )]
+            let mut ws = accept_hdr(
+                listener.accept().unwrap().0,
+                |r: &Request, response: Response| {
+                    assert_eq!(r.uri(), "/gateway/v2/responses?region=eu%2Fwest&x=2");
+                    Ok(response)
+                },
+            )
+            .unwrap();
+            ws.read().unwrap();
+            let delta = json!({"type":kind, "delta":"a�", "output_index":0});
+            ws.send(Message::binary(delta.to_string().into_bytes()))
+                .unwrap();
+            seen.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = json!({"type":"response.done", "response": {"status":"completed", "output":[
+                {"type":"message", "content":[part]}
+            ]}});
+            ws.send(Message::text(done.to_string())).unwrap();
+        });
+        let mut text = String::new();
+        translate_with_recovery(
+            &settings,
+            "English",
+            "German",
+            "A sentence.",
+            &watch::channel(false).1,
+            |event| match event {
+                Output::Append(delta) => {
+                    assert_eq!(delta, "a�");
+                    text.push_str(delta);
+                    ack.send(()).unwrap();
+                }
+                Output::Replace(snapshot) => text = snapshot.into(),
+                Output::Retrying => panic!("unexpected replay"),
+            },
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(text, "final");
     }
 }

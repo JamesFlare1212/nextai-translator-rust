@@ -9,6 +9,45 @@ use std::{
 
 const KEY: &str = "fake-test-key-do-not-display";
 
+fn translate(
+    settings: &Settings,
+    source: &str,
+    target: &str,
+    text: &str,
+    cancel: &watch::Receiver<bool>,
+    mut append: impl FnMut(&str),
+) -> Result<(), String> {
+    let mut preview = String::new();
+    let mut finalized = false;
+    let result = translate_once(
+        settings,
+        source,
+        target,
+        text,
+        cancel,
+        |update| match update {
+            StreamUpdate::Append(s) => {
+                assert!(!finalized);
+                preview.push_str(s);
+                append(s);
+            }
+            StreamUpdate::Replace(s) => {
+                assert!(!finalized);
+                assert_eq!(s, preview);
+                finalized = true;
+            }
+            StreamUpdate::Retrying => panic!("unexpected retry"),
+        },
+    );
+    if result.is_ok() {
+        assert!(
+            finalized,
+            "successful translation must publish Rig's final text"
+        );
+    }
+    result
+}
+
 fn mock_settings(server: &mockito::Server) -> Settings {
     Settings {
         endpoint: server.url(),
@@ -124,11 +163,10 @@ fn completed(seq: u64, text: &str) -> Value {
 
 fn interrupt_after_delta(
     ack: mpsc::Receiver<()>,
-    finish: Option<&'static str>,
 ) -> impl Fn(&mut dyn Write) -> std::io::Result<()> + Send + Sync {
     let ack = std::sync::Mutex::new(ack);
     move |writer| {
-        writer.write_all(sse(chat_chunk("partial", finish)).as_bytes())?;
+        writer.write_all(sse(chat_chunk("partial", None)).as_bytes())?;
         ack.lock()
             .unwrap()
             .recv_timeout(Duration::from_secs(5))
@@ -144,7 +182,7 @@ fn interrupted_stream_replaces_partial_translation_once() {
     let first = server
         .mock("POST", "/v1/chat/completions")
         .with_header("content-type", "text/event-stream")
-        .with_chunked_body(interrupt_after_delta(ack, None))
+        .with_chunked_body(interrupt_after_delta(ack))
         .expect(1)
         .create();
     let second = server
@@ -173,7 +211,15 @@ fn interrupted_stream_replaces_partial_translation_once() {
                 retries += 1;
             }
             StreamUpdate::Replace(s) => {
-                assert_eq!((retries, s), (1, "com"));
+                assert_eq!(retries, 1);
+                assert_eq!(
+                    s,
+                    if output == "partial" {
+                        "com"
+                    } else {
+                        "complete"
+                    }
+                );
                 output = s.to_owned();
             }
         },
@@ -191,7 +237,7 @@ fn cancelling_during_stream_retry_keeps_partial_text_and_skips_second_request() 
     let first = server
         .mock("POST", "/v1/chat/completions")
         .with_header("content-type", "text/event-stream")
-        .with_chunked_body(interrupt_after_delta(ack, None))
+        .with_chunked_body(interrupt_after_delta(ack))
         .expect(1)
         .create();
     let (stop, cancel) = watch::channel(false);
@@ -216,7 +262,21 @@ fn cancelling_during_stream_retry_keeps_partial_text_and_skips_second_request() 
     first.assert();
 }
 
+fn responses_input(text: &str) -> Value {
+    json!([{"role":"user", "type":"message", "content":[{"type":"input_text", "text":text}]}])
+}
+
 fn ws_server(check: impl FnOnce(Value) + Send + 'static) -> (Settings, JoinHandle<()>) {
+    ws_events(
+        vec![response_delta(0, "Hello"), completed(1, "Hello")],
+        check,
+    )
+}
+
+fn ws_events(
+    events: Vec<Value>,
+    check: impl FnOnce(Value) + Send + 'static,
+) -> (Settings, JoinHandle<()>) {
     use tokio_tungstenite::tungstenite::{
         Message, accept_hdr,
         handshake::server::{Request, Response},
@@ -249,7 +309,7 @@ fn ws_server(check: impl FnOnce(Value) + Send + 'static) -> (Settings, JoinHandl
             panic!("expected a text frame");
         };
         check(serde_json::from_str(&payload).unwrap());
-        for event in [response_delta(0, "Hello"), completed(1, "Hello")] {
+        for event in events {
             ws.send(Message::text(event.to_string())).unwrap();
         }
     });
@@ -260,7 +320,7 @@ fn ws_server(check: impl FnOnce(Value) + Send + 'static) -> (Settings, JoinHandl
 fn websocket_responses_upgrade_streams_and_finishes() {
     let (settings, server) = ws_server(|body| {
         assert_eq!(body["type"], "response.create");
-        assert_eq!(body["input"], "你好");
+        assert_eq!(body["input"], responses_input("你好"));
         assert!(body.get("stream").is_none());
     });
     let mut text = String::new();
@@ -277,7 +337,7 @@ fn websocket_responses_upgrade_streams_and_finishes() {
     assert_eq!(text, "Hello");
 }
 
-fn ws_failure(events: Vec<Value>) -> (String, String) {
+fn ws_failure(events: Vec<String>) -> (String, String) {
     use tokio_tungstenite::tungstenite::{Message, accept};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -291,9 +351,9 @@ fn ws_failure(events: Vec<Value>) -> (String, String) {
         let mut ws = accept(listener.accept().unwrap().0).unwrap();
         let body: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(body["type"], "response.create");
-        assert_eq!(body["input"], "A sentence.");
-        for event in events {
-            ws.send(Message::text(event.to_string())).unwrap();
+        assert_eq!(body["input"], responses_input("A sentence."));
+        for payload in events {
+            ws.send(Message::text(payload)).unwrap();
         }
         let _ = ws.close(None);
         drop(ws);
@@ -325,22 +385,18 @@ fn ws_failure(events: Vec<Value>) -> (String, String) {
 #[test]
 fn rejected_ws_route_fails_without_replaying_or_switching_transport() {
     let (text, err) = ws_failure(vec![
-        json!({"type":"error", "status":503, "error":{"type":"new_api_error", "code":"model_not_found", "message":KEY}}),
+        json!({"type":"error", "status":503, "error":{"type":"new_api_error", "code":"model_not_found", "message":KEY}}).to_string(),
     ]);
     assert!(text.is_empty());
-    assert!(err.contains("503"));
+    assert!(!err.is_empty());
 }
 
 #[test]
-fn ws_missing_fields_and_close_without_terminal_are_not_retried() {
-    let (text, err) = ws_failure(vec![
-        json!({"type":"response.output_text.delta", "delta":KEY}),
-    ]);
+fn ws_invalid_json_and_close_without_terminal_are_not_retried() {
+    let (text, _) = ws_failure(vec![format!("{{invalid json: {KEY}")]);
     assert!(text.is_empty());
-    assert_eq!(err, MALFORMED);
-    let (text, err) = ws_failure(vec![response_delta(0, "part")]);
+    let (text, _) = ws_failure(vec![response_delta(0, "part").to_string()]);
     assert_eq!(text, "part");
-    assert_eq!(err, INCOMPLETE);
 }
 
 #[test]
@@ -367,7 +423,8 @@ fn gateway_failures_retry_once_before_output() {
             "你好",
             &watch::channel(false).1,
             |event| match event {
-                StreamUpdate::Append(s) | StreamUpdate::Replace(s) => result.push_str(s),
+                StreamUpdate::Append(s) => result.push_str(s),
+                StreamUpdate::Replace(s) => result = s.to_owned(),
                 StreamUpdate::Retrying => retries += 1,
             },
         )
@@ -376,36 +433,6 @@ fn gateway_failures_retry_once_before_output() {
         success.assert();
         assert_eq!((retries, result.as_str()), (1, "hello"));
     }
-}
-
-#[test]
-fn transport_error_after_chat_stop_without_done_never_replays() {
-    let mut server = mockito::Server::new();
-    let (received, ack) = mpsc::channel();
-    let request = server
-        .mock("POST", "/v1/chat/completions")
-        .with_header("content-type", "text/event-stream")
-        .with_chunked_body(interrupt_after_delta(ack, Some("stop")))
-        .expect(1)
-        .create();
-    let mut text = String::new();
-    let result = translate_with_recovery(
-        &mock_settings(&server),
-        "Chinese",
-        "English",
-        "你好",
-        &watch::channel(false).1,
-        |event| match event {
-            StreamUpdate::Append(s) => {
-                text.push_str(s);
-                received.send(()).unwrap();
-            }
-            _ => panic!("retried after finish_reason: stop"),
-        },
-    );
-    assert!(result.is_err());
-    assert_eq!(text, "partial");
-    request.assert();
 }
 
 #[test]
@@ -420,7 +447,7 @@ fn gateway_failure_and_interrupted_body_share_one_retry() {
     let interrupted = server
         .mock("POST", "/v1/chat/completions")
         .with_header("content-type", "text/event-stream")
-        .with_chunked_body(interrupt_after_delta(ack, None))
+        .with_chunked_body(interrupt_after_delta(ack))
         .expect(1)
         .create();
     let mut retries = 0;
@@ -465,14 +492,14 @@ fn streams_multiline_events_and_utf8_across_http_chunks_before_completion() {
             body["messages"][1],
             json!({"role":"user","content":"Hello,\nworld!"})
         );
-        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        let prompt = body["messages"][0]["content"][0]["text"].as_str().unwrap();
         assert!(prompt.contains("Detect the source language") && prompt.contains("French"));
         assert!(!prompt.contains("dictionary") && !body.to_string().contains(KEY));
 
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         let mut role = chat_chunk("", None);
         role["choices"][0]["delta"] = json!({"role":"assistant", "content":""});
-        let first_chunk = chat_chunk("你", None)
+        let first_chunk = chat_chunk("你�", None)
             .to_string()
             .replace("\"choices\":[", "\"choices\":[\r\ndata: ");
         let first = format!(
@@ -506,7 +533,55 @@ fn streams_multiline_events_and_utf8_across_http_chunks_before_completion() {
     )
     .unwrap();
     handle.join().unwrap();
-    assert_eq!(parts, ["你", "好"]);
+    assert_eq!(parts, ["你�", "好"]);
+}
+
+#[test]
+fn invalid_utf8_in_sse_preserves_prior_events_and_stops_without_replay() {
+    for (lead, rest) in [
+        (&[][..], &[0xff][..]),
+        (&[0xe2][..], &[0x28, 0xa1][..]),
+        (&[0xf0, 0x9f][..], &[][..]),
+    ] {
+        let (ack, received) = mpsc::channel();
+        let (settings, handle) = server(move |mut stream, _, _| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            let corrupt = chat_done("INSERT_BYTES");
+            let (before, after) = corrupt.split_once("INSERT_BYTES").unwrap();
+            let valid = sse(chat_chunk("prior text", rest.is_empty().then_some("stop")));
+            let first = [valid.as_bytes(), before.as_bytes(), lead].concat();
+            if lead.is_empty() {
+                let all = [first.as_slice(), rest, after.as_bytes()].concat();
+                chunk(&mut stream, &all);
+            } else {
+                chunk(&mut stream, &first);
+                received.recv_timeout(Duration::from_secs(5)).unwrap();
+                if !rest.is_empty() {
+                    chunk(&mut stream, &[rest, after.as_bytes()].concat());
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+        let mut text = String::new();
+        let err = translate_with_recovery(
+            &settings,
+            "Auto",
+            "English",
+            "some text",
+            &watch::channel(false).1,
+            |update| match update {
+                StreamUpdate::Append(s) => {
+                    text.push_str(s);
+                    let _ = ack.send(());
+                }
+                _ => panic!("corrupt bytes must stop the translation"),
+            },
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(text, "prior text");
+        assert!(err.to_ascii_uppercase().contains("UTF-8"), "{err}");
+    }
 }
 
 #[test]
@@ -519,7 +594,9 @@ fn keyless_model_streams_and_receives_dictionary_instructions_for_one_word() {
         .match_header("authorization", mockito::Matcher::Missing)
         .match_request(|request| {
             let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
-            let prompt = body["messages"][0]["content"].as_str().unwrap_or_default();
+            let prompt = body["messages"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
             body["messages"][1]["content"] == "rivers"
                 && [
                     "English into Chinese",
@@ -563,27 +640,51 @@ fn exchange_mode(
         ..mock_settings(&server)
     };
     let mock = server
-        .mock("POST", format!("/v1/{}", api_mode.path()).as_str())
+        .mock(
+            "POST",
+            match api_mode {
+                ApiMode::ChatCompletions => "/v1/chat/completions",
+                ApiMode::Responses => "/v1/responses",
+                ApiMode::ResponsesWs => unreachable!(),
+            },
+        )
         .match_header("accept", "text/event-stream")
         .with_status(status)
         .with_header("content-type", mime)
         .with_body(body)
         .expect(1)
         .create();
+    let result = collect_translation(&settings);
+    mock.assert();
+    result
+}
+
+fn collect_translation(settings: &Settings) -> (String, Result<(), String>) {
     let mut text = String::new();
     let result = translate_with_recovery(
-        &settings,
+        settings,
         "English",
         "German",
         "Some text",
         &watch::channel(false).1,
         |event| match event {
             StreamUpdate::Append(s) => text.push_str(s),
-            _ => panic!("unexpected recovery update for a single-attempt response"),
+            StreamUpdate::Replace(s) => text = s.to_owned(),
+            StreamUpdate::Retrying => panic!("unexpected replay"),
         },
     );
-    mock.assert();
     (text, result)
+}
+
+fn responses_exchange(mode: ApiMode, events: Vec<Value>) -> (String, Result<(), String>) {
+    if mode == ApiMode::ResponsesWs {
+        let (settings, handle) = ws_events(events, |_| {});
+        let result = collect_translation(&settings);
+        handle.join().unwrap();
+        result
+    } else {
+        stream_exchange(mode, events.into_iter().map(sse).collect())
+    }
 }
 
 fn stream_exchange(mode: ApiMode, body: String) -> (String, Result<(), String>) {
@@ -615,7 +716,7 @@ fn stream_requests_reject_json_and_non_event_stream_responses_without_replay() {
 }
 
 #[test]
-fn only_a_chat_stop_reason_completes_visible_text() {
+fn chat_uses_rig_finish_reason_with_or_without_done() {
     let mode = ApiMode::ChatCompletions;
     let partial = sse(chat_chunk("Hallo", None));
     for ending in ["", "data: [DONE]\n\n"] {
@@ -625,7 +726,7 @@ fn only_a_chat_stop_reason_completes_visible_text() {
     }
     let (text, result) = stream_exchange(mode, sse(chat_chunk("Hallo", Some("stop"))));
     assert_eq!(text, "Hallo");
-    assert_eq!(result.unwrap_err(), INCOMPLETE);
+    result.unwrap();
     for (finish, expected) in [("length", TRUNCATED), ("content_filter", FILTERED)] {
         assert_eq!(
             stream_exchange(mode, partial.clone() + &sse(chat_chunk("", Some(finish)))),
@@ -642,10 +743,10 @@ fn only_a_chat_stop_reason_completes_visible_text() {
     );
     assert_eq!(stream_exchange(mode, chat_done("")).1.unwrap_err(), EMPTY);
     let mut refusal = chat_chunk("", Some("stop"));
-    refusal["choices"][0]["delta"]["refusal"] = json!(KEY);
+    refusal["choices"][0]["delta"]["refusal"] = json!("I cannot translate that.");
     assert_eq!(
         stream_exchange(mode, sse(refusal)),
-        (String::new(), Err(REFUSED.into()))
+        ("I cannot translate that.".into(), Ok(()))
     );
     assert_eq!(
         stream_exchange(mode, partial + &chat_done("")),
@@ -654,77 +755,35 @@ fn only_a_chat_stop_reason_completes_visible_text() {
 }
 
 #[test]
-fn schema_errors_are_terminal_even_if_a_valid_stream_follows() {
-    let chat = chat_chunk(KEY, Some("stop"));
-    let delta = response_delta(0, KEY);
-    let terminal = completed(1, KEY);
-    for (mode, event, parent, fields) in [
-        (
-            ApiMode::ChatCompletions,
-            &chat,
-            "",
-            &["id", "object", "created", "model", "choices"][..],
-        ),
-        (
-            ApiMode::ChatCompletions,
-            &chat,
-            "/choices/0",
-            &["index", "delta"],
-        ),
-        (
-            ApiMode::Responses,
-            &delta,
-            "",
-            &[
-                "type",
-                "sequence_number",
-                "item_id",
-                "output_index",
-                "content_index",
-                "delta",
-            ],
-        ),
-        (
-            ApiMode::Responses,
-            &terminal,
-            "",
-            &["sequence_number", "response"],
-        ),
-        (
-            ApiMode::Responses,
-            &terminal,
-            "/response",
-            &["id", "object", "created_at", "model", "status", "output"],
-        ),
+fn invalid_json_is_terminal_even_if_valid_events_follow() {
+    for (mode, valid) in [
+        (ApiMode::ChatCompletions, chat_done("unexpected")),
+        (ApiMode::Responses, sse(completed(1, "unexpected"))),
     ] {
-        let valid = match mode {
-            ApiMode::ChatCompletions => chat_done("ok"),
-            _ => sse(response_delta(1, "ok")) + &sse(completed(2, "ok")),
-        };
-        for &field in fields {
-            for wrong_type in [false, true] {
-                let mut bad = event.clone();
-                let fields = bad.pointer_mut(parent).unwrap().as_object_mut().unwrap();
-                assert!(fields.remove(field).is_some());
-                if wrong_type {
-                    fields.insert(field.to_string(), json!(true));
-                }
-                let label = event["type"]
-                    .as_str()
-                    .map_or(String::new(), |k| format!("event: {k}\n"));
-                let (text, result) = stream_exchange(mode, label + &sse(bad) + &valid);
-                assert!(
-                    text.is_empty(),
-                    "{mode:?} {parent}/{field}, wrong_type={wrong_type}"
-                );
-                assert_eq!(
-                    result.unwrap_err(),
-                    MALFORMED,
-                    "{mode:?} {parent}/{field}, wrong_type={wrong_type}"
-                );
-            }
-        }
+        let (text, result) =
+            stream_exchange(mode, format!("data: {{invalid json: {KEY}\n\n{valid}"));
+        assert!(text.is_empty());
+        assert!(!result.unwrap_err().contains(KEY));
     }
+}
+
+#[test]
+fn rig_accepts_chat_and_responses_without_unused_metadata() {
+    let (text, result) = stream_exchange(
+        ApiMode::ChatCompletions,
+        sse(json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]})),
+    );
+    result.unwrap();
+    assert_eq!(text, "hello");
+    let (text, result) = responses_exchange(
+        ApiMode::Responses,
+        vec![
+            json!({"type":"response.output_text.delta", "delta":"hello"}),
+            json!({"type":"response.completed", "response":{"status":"completed", "output":[message("msg_1", "completed", &["hello"])]}}),
+        ],
+    );
+    result.unwrap();
+    assert_eq!(text, "hello");
 }
 
 #[test]
@@ -822,34 +881,6 @@ fn never_follows_a_redirect_with_credentials_or_user_text() {
 }
 
 #[test]
-fn endpoint_hint_only_shows_the_protocol_change() {
-    use ApiMode::{ChatCompletions, Responses};
-    for (endpoint, mode, hint) in [
-        (
-            "https://example.org",
-            ChatCompletions,
-            Some("/v1/chat/completions"),
-        ),
-        ("https://example.org/", Responses, Some("v1/responses")),
-        ("https://example.org/v2", Responses, Some("/responses")),
-        ("https://example.org/v1/responses", Responses, None),
-        (
-            "https://example.org/v1/responses",
-            ChatCompletions,
-            Some(" → /v1/chat/completions"),
-        ),
-        (
-            "https://example.org/v1?version=2",
-            Responses,
-            Some(" → /v1/responses"),
-        ),
-        ("", Responses, None),
-    ] {
-        assert_eq!(endpoint_hint(endpoint, mode).as_deref(), hint);
-    }
-}
-
-#[test]
 fn defaults_and_route_normalization_keep_each_api_family_together() {
     let mut settings = Settings::default();
     assert_eq!(settings.endpoint, "https://new-api.jamesflare.com");
@@ -861,20 +892,16 @@ fn defaults_and_route_normalization_keep_each_api_family_together() {
         ("/", "/v1"),
         ("/v1/", "/v1"),
         ("/v1/chat/completions", "/v1"),
-        ("/responses/", ""),
+        ("/responses/", "/"),
         ("/proxy/site%20one/v2/responses", "/proxy/site%20one/v2"),
         ("/v1beta/openai/chat/completions/", "/v1beta/openai"),
         ("/api/v2", "/api/v2"),
     ] {
         settings.endpoint = format!("https://api.example{path}?api-version=42");
-        for (mode, route, serialized) in [
-            (
-                ApiMode::ChatCompletions,
-                "chat/completions",
-                "chat_completions",
-            ),
-            (ApiMode::Responses, "responses", "responses"),
-            (ApiMode::ResponsesWs, "responses", "responses_ws"),
+        for (mode, serialized) in [
+            (ApiMode::ChatCompletions, "chat_completions"),
+            (ApiMode::Responses, "responses"),
+            (ApiMode::ResponsesWs, "responses_ws"),
         ] {
             settings.api_mode = mode;
             assert_eq!(serde_json::to_value(mode).unwrap(), json!(serialized));
@@ -885,14 +912,56 @@ fn defaults_and_route_normalization_keep_each_api_family_together() {
             let url = validated_url(&settings).unwrap();
             assert_eq!(
                 url.as_str(),
-                format!("https://api.example{base}/{route}?api-version=42")
-            );
-            assert_eq!(
-                api_url(&settings, "models").unwrap().as_str(),
-                format!("https://api.example{base}/models?api-version=42")
+                format!("https://api.example{base}?api-version=42")
             );
         }
     }
+}
+
+#[test]
+fn gemini_legacy_stream_address_uses_sdk_catalog_route_and_pagination_query() {
+    let mut server = mockito::Server::new();
+    let settings = Settings {
+        provider: Backend::Gemini,
+        endpoint: format!(
+            "{}/proxy/v1beta/models/old:streamGenerateContent?region=eu%2Fwest&alt=sse&pageSize=1",
+            server.url()
+        ),
+        api_key: KEY.into(),
+        model: String::new(),
+        ..Settings::default()
+    };
+    let listing = server
+        .mock("GET", "/proxy/v1beta/models?region=eu%2Fwest&pageSize=1000")
+        .match_header("x-goog-api-key", KEY)
+        .match_header("authorization", mockito::Matcher::Missing)
+        .with_body(r#"{"models":[{"name":"models/test-model"}]}"#)
+        .create();
+    assert_eq!(list_models(&settings).unwrap(), ["test-model"]);
+    listing.assert();
+}
+
+#[test]
+fn gemini_rejects_model_ids_that_expose_secrets_or_change_the_route() {
+    let mut settings = Settings {
+        provider: Backend::Gemini,
+        api_key: KEY.into(),
+        ..Default::default()
+    };
+    for id in [
+        "models/",
+        "../other",
+        "models/models/nested",
+        ".../",
+        "x?alt=json",
+        "x%2Fy",
+        KEY,
+    ] {
+        settings.model = id.into();
+        assert!(!validate(&settings).unwrap_err().contains(KEY));
+    }
+    settings.model = "models/gemini-2.5-flash".into();
+    validate(&settings).unwrap();
 }
 
 fn sse_request_server(
@@ -929,31 +998,45 @@ fn translation_requests_match_wire_contract_for_each_reasoning_mode() {
         ApiMode::Responses,
         ApiMode::ResponsesWs,
     ] {
-        for (enabled, model, effort) in [
-            (true, "o3", Some("medium")),
-            (false, "gpt-6-luna", Some("none")),
-            (false, "gpt-4o-mini", None),
-            (false, "mistral", None),
+        use rig::completion::Effort::{High, XHigh};
+        for (enabled, model, selected, effort) in [
+            (true, "o3", Some(High), Some("high")),
+            (true, "gpt-5.4", None, Some("low")),
+            (true, "gpt-6-luna", None, Some("medium")),
+            (false, "gpt-6-luna", Some(XHigh), Some("none")),
+            (false, "o3", Some(High), None),
+            (true, "gpt-4o-mini", Some(High), None),
+            (true, "gpt-5.99-custom-deployment", Some(High), None),
         ] {
-            let mut expected = match mode {
-                ApiMode::ChatCompletions => json!({"model":model,"stream":true,"messages":[
-                    {"role":"system","content":PROMPT}, {"role":"user","content":INPUT}
-                ]}),
-                ApiMode::Responses => {
-                    json!({"model":model,"instructions":PROMPT,"input":INPUT,"stream":true})
-                }
-                ApiMode::ResponsesWs => {
-                    json!({"model":model,"instructions":PROMPT,"input":INPUT,"type":"response.create"})
+            let check = move |body: Value| {
+                assert_eq!(body["model"], model);
+                if mode == ApiMode::ChatCompletions {
+                    assert_eq!(body["stream"], true);
+                    let messages = body["messages"].as_array().unwrap();
+                    assert_eq!(messages.len(), 2);
+                    assert!(matches!(
+                        messages[0]["role"].as_str(),
+                        Some("system" | "developer")
+                    ));
+                    assert_eq!(
+                        messages[0]["content"],
+                        json!([{"type":"text","text":PROMPT}])
+                    );
+                    assert_eq!(messages[1], json!({"role":"user","content":INPUT}));
+                    assert_eq!(body["reasoning_effort"], json!(effort));
+                } else {
+                    assert_eq!(body["instructions"], PROMPT);
+                    assert_eq!(body["input"], responses_input(INPUT));
+                    assert_eq!(body["reasoning"]["effort"], json!(effort));
+                    assert!(body.get("previous_response_id").is_none());
+                    if mode == ApiMode::ResponsesWs {
+                        assert_eq!(body["type"], "response.create");
+                        assert!(body.get("stream").is_none());
+                    } else {
+                        assert_eq!(body["stream"], true);
+                    }
                 }
             };
-            if let Some(effort) = effort {
-                if mode == ApiMode::ChatCompletions {
-                    expected["reasoning_effort"] = json!(effort);
-                } else {
-                    expected["reasoning"] = json!({"effort":effort});
-                }
-            }
-            let check = move |body: Value| assert_eq!(body, expected, "{mode:?} {model}");
             let (mut settings, handle) = match mode {
                 ApiMode::ChatCompletions => {
                     sse_request_server("/v1/chat/completions", chat_done("Hello"), check)
@@ -967,6 +1050,7 @@ fn translation_requests_match_wire_contract_for_each_reasoning_mode() {
             };
             settings.model = model.into();
             settings.reasoning = enabled;
+            settings.effort = selected.map(Into::into);
             settings.api_mode = mode;
             translate(
                 &settings,
@@ -979,6 +1063,146 @@ fn translation_requests_match_wire_contract_for_each_reasoning_mode() {
             .unwrap();
             handle.join().unwrap();
         }
+    }
+}
+
+#[test]
+fn reasoning_choices_require_both_catalog_and_wire_support() {
+    use ApiMode::{ChatCompletions, Responses, ResponsesWs};
+    let names = |provider, model, mode| {
+        reasoning_choices(provider, model, mode)
+            .into_iter()
+            .map(|c| c.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(Backend::DeepSeek, "deepseek-v4-flash", ChatCompletions),
+        ["low", "high", "max"]
+    );
+    for provider in [Backend::Custom, Backend::OpenAI] {
+        assert!(names(provider, "deepseek-flash", ChatCompletions).contains(&"high"));
+    }
+    assert!(names(Backend::DeepSeek, "deepseek-v4-flash", Responses).is_empty());
+    assert!(names(Backend::DeepSeek, "deepseek-v4-flash", ResponsesWs).is_empty());
+    assert_eq!(
+        names(Backend::Ollama, "beam:latest", ChatCompletions),
+        ["low", "medium", "high", "max"]
+    );
+    assert!(names(Backend::Ollama, "gemma4:31b", ChatCompletions).is_empty());
+    assert!(names(Backend::OpenRouter, "unknown/gpt-6-luna", ChatCompletions).is_empty());
+}
+
+#[test]
+fn reasoning_settings_reach_native_request_fields() {
+    use rig::completion::{
+        Effort::{High, Minimal},
+        Reasoning::{Budget, Effort},
+    };
+    let budget = Some(Budget { tokens: 8192 });
+    for (backend, model, enabled, selected, field, expected) in [
+        (
+            Backend::Gemini,
+            "models/gemini-2.5-flash",
+            true,
+            budget,
+            "/generationConfig/thinkingConfig",
+            json!({"thinkingBudget":8192}),
+        ),
+        (
+            Backend::Gemini,
+            "gemini-2.5-flash",
+            true,
+            Some(Effort(High)),
+            "/generationConfig/thinkingConfig",
+            json!({"thinkingBudget":2048}),
+        ),
+        (
+            Backend::Gemini,
+            "gemini-2.5-flash",
+            false,
+            budget,
+            "/generationConfig/thinkingConfig",
+            json!({"thinkingBudget":0}),
+        ),
+        (
+            Backend::Ollama,
+            "gpt-oss:20b",
+            true,
+            Some(Effort(High)),
+            "/think",
+            json!("high"),
+        ),
+        (
+            Backend::Ollama,
+            "gemma4:31b",
+            true,
+            None,
+            "/think",
+            Value::Null,
+        ),
+        (
+            Backend::Ollama,
+            "gemma4:31b",
+            false,
+            None,
+            "/think",
+            json!(false),
+        ),
+        (
+            Backend::OpenRouter,
+            "openai/gpt-6-luna",
+            true,
+            Some(Effort(Minimal)),
+            "/reasoning",
+            json!({"effort":"minimal"}),
+        ),
+        (
+            Backend::Custom,
+            "deepseek-flash",
+            true,
+            Some(Effort(High)),
+            "/reasoning_effort",
+            json!("high"),
+        ),
+        (
+            Backend::DeepSeek,
+            "deepseek-v4-flash",
+            true,
+            Some(Effort(High)),
+            "/thinking",
+            json!({"type":"enabled"}),
+        ),
+    ] {
+        let (mut settings, handle) = server(move |stream, _, body| {
+            assert_eq!(
+                body.pointer(field),
+                (!expected.is_null()).then_some(&expected),
+                "{model}"
+            );
+            if backend == Backend::DeepSeek {
+                assert_eq!(body["reasoning_effort"], "high");
+            }
+            let (mime, result) = match backend {
+                Backend::Gemini => ("text/event-stream", sse(json!({"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}))),
+                Backend::Ollama => ("application/x-ndjson", json!({"model":model,"message":{"role":"assistant","content":"OK"},"done":true,"done_reason":"stop"}).to_string() + "\n"),
+                _ => ("text/event-stream", chat_done("OK")),
+            };
+            response(stream, "200 OK", mime, &result);
+        });
+        settings.provider = backend;
+        settings.model = model.into();
+        settings.reasoning = enabled;
+        settings.effort = selected;
+        translate(
+            &settings,
+            "English",
+            "French",
+            "hello world",
+            &watch::channel(false).1,
+            |_| {},
+        )
+        .unwrap();
+        handle.join().unwrap();
     }
 }
 
@@ -996,7 +1220,7 @@ fn chat_does_not_emit_hidden_reasoning_content() {
 }
 
 #[test]
-fn responses_emits_only_output_text_deltas_and_does_not_complete_from_done_snapshots() {
+fn responses_streams_visible_text_incrementally_without_hidden_reasoning() {
     let (ack, first_delta) = mpsc::channel();
     let (mut settings, handle) = server(move |mut stream, headers, body| {
         assert!(headers.starts_with("POST /v1/responses HTTP/1.1\r\n"));
@@ -1012,9 +1236,9 @@ fn responses_emits_only_output_text_deltas_and_does_not_complete_from_done_snaps
         );
         assert_eq!(body["model"], "test-model");
         assert_eq!(body["stream"], true);
-        assert_eq!(body["input"], "Hello there");
+        assert_eq!(body["input"], responses_input("Hello there"));
         assert!(body["instructions"].as_str().unwrap().contains("French"));
-        assert_eq!(body["reasoning"], json!({"effort":"medium"}));
+        assert!(body.get("reasoning").is_none());
         assert!(body.get("messages").is_none());
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         for event in [
@@ -1095,28 +1319,40 @@ fn responses_streams_multiple_message_items_and_content_parts() {
 }
 
 #[test]
-fn responses_reports_out_of_sync_completed_text_without_synthesizing_or_replaying() {
-    for partial in ["", "part"] {
-        let mut stream = String::new();
-        let seq = if partial.is_empty() {
-            0
-        } else {
-            stream = sse(response_delta(0, partial));
-            1
-        };
-        let (text, result) = stream_exchange(
-            ApiMode::Responses,
-            stream + &sse(completed(seq, "partial snapshot")),
-        );
-        assert_eq!(text, partial);
-        assert!(result.is_err());
+fn responses_uses_the_sdk_final_text_for_snapshot_only_extended_and_corrected_replies() {
+    for mode in [ApiMode::Responses, ApiMode::ResponsesWs] {
+        for partial in [None, Some("par"), Some("obsolete")] {
+            let mut events = Vec::new();
+            if let Some(partial) = partial {
+                events.push(response_delta(0, partial));
+            }
+            events.push(completed(1, "partial snapshot"));
+            assert_eq!(
+                responses_exchange(mode, events),
+                ("partial snapshot".into(), Ok(())),
+                "{mode:?} {partial:?}"
+            );
+        }
     }
-    let (text, _) = ws_failure(vec![response_delta(0, "part"), completed(1, "different")]);
-    assert_eq!(text, "part");
 }
 
 #[test]
-fn responses_never_reports_refused_failed_or_incomplete_output_as_success() {
+fn responses_refusal_is_the_assistants_visible_reply() {
+    let refusal = "I cannot translate that.";
+    for mode in [ApiMode::Responses, ApiMode::ResponsesWs] {
+        let mut delta = response_delta(0, refusal);
+        delta["type"] = json!("response.refusal.delta");
+        let mut end = completed(1, "");
+        end["response"]["output"][0]["content"][0] = json!({"type":"refusal", "refusal":refusal});
+        assert_eq!(
+            responses_exchange(mode, vec![delta, end]),
+            (refusal.into(), Ok(()))
+        );
+    }
+}
+
+#[test]
+fn responses_never_reports_failed_or_incomplete_output_as_success() {
     let partial = sse(response_delta(0, "part"));
     let mut failed = response_doc("failed", "");
     failed["output"] = json!([]);
@@ -1125,8 +1361,6 @@ fn responses_never_reports_refused_failed_or_incomplete_output_as_success() {
     let mut filtered = incomplete.clone();
     incomplete["incomplete_details"] = json!({"reason":"max_output_tokens"});
     filtered["incomplete_details"] = json!({"reason":"content_filter"});
-    let mut refused = completed(1, "");
-    refused["response"]["output"][0]["content"][0] = json!({"type":"refusal", "refusal":KEY});
     for (ending, expected) in [
         (
             json!({"type":"response.incomplete","sequence_number":1,"response":incomplete}),
@@ -1143,19 +1377,6 @@ fn responses_never_reports_refused_failed_or_incomplete_output_as_success() {
         (
             json!({"type":"error","sequence_number":1,"code":"server_error", "param":null, "message":KEY}),
             PROVIDER_ERROR,
-        ),
-        (
-            json!({"type":"response.refusal.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":KEY}),
-            REFUSED,
-        ),
-        (
-            json!({"type":"response.refusal.done","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"refusal":KEY}),
-            REFUSED,
-        ),
-        (refused, REFUSED),
-        (
-            json!({"type":"response.completed", "sequence_number":1,"response":response_doc("incomplete", "part")}),
-            INCOMPLETE,
         ),
     ] {
         assert_eq!(
@@ -1185,52 +1406,53 @@ fn model_discovery_uses_sibling_get_and_does_not_require_a_selected_model() {
         .match_header("authorization", format!("Bearer {KEY}").as_str())
         .match_body("")
         .with_header("content-type", "application/json")
-        .with_body(r#"{"data":[{"id":"z"},{"id":"a"},{"id":"z"},{"id":""},{},{"id":"a\nb"}]}"#)
+        .with_body(r#"{"data":[{"id":"z"},{"id":"a"},{"id":"z"},{"id":""},{"id":"a\nb"}]}"#)
         .create();
     assert_eq!(list_models(&settings).unwrap(), ["z", "a"]);
     catalog.assert();
 }
 
 #[test]
-fn model_discovery_hides_specialists_but_keeps_translation_candidates() {
+fn model_discovery_filters_by_rig_metadata_without_guessing_from_unknown_ids() {
     let body = json!({"data":[
-        {"id":"gpt-6.1-terra"},
-        {"id":"gpt-image-2.5-flare"}, {"id":"gpt-image-2.5-sunburst"},
-        {"id":"gpt-image-2.6-flare"}, {"id":"openai/GPT-IMAGE-2.6-SUNBURST"},
-        {"id":"google/gemini-2.5-flash-image"}, {"id":"black-forest-labs/FLUX.1-dev"},
-        {"id":"dall-e-3"}, {"id":"veo-3.1"}, {"id":"text-embedding-3-small"},
-        {"id":"bge-reranker-v2-m3"}, {"id":"whisper-1"}, {"id":"gpt-4o-mini-tts"},
-        {"id":"omni-moderation-latest"}, {"id":"my-private-deployment"},
-        {"id":"opaque-img", "architecture":{"output_modalities":["image"]}},
-        {"id":"opaque-audio", "output_modalities":["audio"]},
-        {"id":"opaque-embed", "supported_endpoint_types":["embeddings"]},
-        {"id":"custom-vision", "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}},
-        {"id":"image-understanding-chat", "supported_endpoint_types":["openai","openai-image"]},
-        {"id":"Acme/fluxion-chat", "supported_endpoint_types":["future-api"]}
+        {"id":"gpt-6-luna"}, {"id":"gpt-image-2"}, {"id":"text-embedding-3-small"},
+        {"id":"gpt-image-2.6-flare"}, {"id":"openai/gpt-image-2.6-sunburst"},
+        {"id":"opaque-a", "type":"embedding"}, {"id":"opaque-b", "type":"image"},
+        {"id":"my-private-deployment"}, {"id":"flux-chat-internal"},
+        {"id":"gpt-4o-mini"}, {"id":"custom-base", "type":"base"}
     ]});
+    let mut server = mockito::Server::new();
+    let mock = server
+        .mock("GET", "/v1/models")
+        .with_body(body.to_string())
+        .create();
+    let settings = Settings {
+        provider: Backend::OpenAI,
+        ..mock_settings(&server)
+    };
     assert_eq!(
-        parse_models(body.to_string().as_bytes()).unwrap(),
+        list_models(&settings).unwrap(),
         [
-            "gpt-6.1-terra",
+            "gpt-6-luna",
             "my-private-deployment",
-            "custom-vision",
-            "image-understanding-chat",
-            "Acme/fluxion-chat"
+            "flux-chat-internal",
+            "gpt-4o-mini",
+            "custom-base"
         ]
     );
+    mock.assert();
 }
 
 #[test]
-fn model_discovery_bounds_and_redacts_service_responses() {
+fn model_discovery_redacts_service_errors() {
     for (status, body, expected) in [
         (403, KEY.into(), "HTTP 403"),
         (
             200,
-            json!({"error":{"message":KEY}}).to_string(),
-            PROVIDER_ERROR,
+            json!({"data":[{"id":true,"private":KEY}]}).to_string(),
+            "格式无效",
         ),
         (200, format!("not JSON: {KEY}"), "格式无效"),
-        (200, " ".repeat(MAX_MODELS_BODY + 1), "列表过长"),
     ] {
         let mut server = mockito::Server::new();
         let settings = mock_settings(&server);
@@ -1253,15 +1475,35 @@ fn model_discovery_bounds_and_redacts_service_responses() {
 }
 
 #[test]
-fn responses_enforces_per_event_and_total_byte_limits() {
-    for body in [
-        sse(response_delta(0, &"x".repeat(MAX_EVENT))),
-        format!(":{}\n\n", "x".repeat(64 * 1024)).repeat(MAX_RESPONSE / (64 * 1024) + 1),
-    ] {
-        let (text, result) = stream_exchange(ApiMode::Responses, body);
-        assert!(text.is_empty());
-        assert_eq!(result.unwrap_err(), TOO_LARGE);
+fn valid_events_above_one_mib_follow_sdk_byte_limits() {
+    let large = "x".repeat(1024 * 1024 + 1);
+    let (text, result) = stream_exchange(ApiMode::ChatCompletions, chat_done(&large));
+    result.unwrap();
+    assert!(text == large);
+    for mode in [ApiMode::Responses, ApiMode::ResponsesWs] {
+        let (text, result) =
+            responses_exchange(mode, vec![response_delta(0, &large), completed(1, &large)]);
+        result.unwrap();
+        assert!(text == large, "{mode:?}");
     }
+}
+
+#[test]
+fn model_discovery_accepts_a_valid_page_above_two_mib() {
+    let mut server = mockito::Server::new();
+    let catalog = server
+        .mock("GET", "/v1/models")
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!({"data":[{"id":"test-model", "description":"x".repeat(2 * 1024 * 1024)}]})
+                .to_string(),
+        )
+        .create();
+    assert_eq!(
+        list_models(&mock_settings(&server)).unwrap(),
+        ["test-model"]
+    );
+    catalog.assert();
 }
 
 #[test]

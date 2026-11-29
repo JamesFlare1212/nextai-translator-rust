@@ -1,4 +1,4 @@
-use crate::engine::{ApiMode, Settings, list_models, translate};
+use crate::engine::{ApiMode, Settings, StreamUpdate, list_models, translate_once};
 use std::{env, fs};
 use tokio::sync::watch;
 
@@ -31,13 +31,17 @@ fn new_api_gpt_6_luna() {
             settings.api_mode = api_mode;
             settings.reasoning = reasoning;
             let mut out = String::new();
-            let result = translate(
+            let result = translate_once(
                 &settings,
                 "English",
                 "Simplified Chinese",
                 "The cat is sleeping.",
                 &watch::channel(false).1,
-                |s| out.push_str(s),
+                |event| match event {
+                    StreamUpdate::Append(s) => out.push_str(s),
+                    StreamUpdate::Replace(s) => out = s.to_owned(),
+                    StreamUpdate::Retrying => unreachable!(),
+                },
             );
             let outcome = match result {
                 Ok(()) if out.contains('猫') && out.contains('睡') => continue,

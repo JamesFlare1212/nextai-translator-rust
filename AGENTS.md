@@ -22,3 +22,7 @@ Use this release notes template, adjusting validation bullets to reflect the che
 
 - <Describe checks/tests that passed/failed>
 ```
+
+# 开发相关
+
+- 使用 Rig 作为请求 LLM 的底层库 https://github.com/0xPlaygrounds/rig https://rig.rs/docs 渠道优先使用原生方法

@@ -40,12 +40,12 @@ fn compose_clear_and_cancel_settings_at_minimum_size(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn near_tied_word_uses_configured_target_unless_manually_overridden(cx: &mut TestAppContext) {
+fn unknown_source_uses_configured_target_unless_manually_overridden(cx: &mut TestAppContext) {
     let (handle, view) = open_test_window(cx);
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
         view.update(cx, |v, _| v.settings.endpoint = "not a URL".into());
-        w.input("HTTP", cx);
+        w.input("404", cx);
         w.render_frame(cx);
         w.click("translate", cx);
         let request = view.read(cx).request.as_ref().unwrap();
@@ -54,10 +54,10 @@ fn near_tied_word_uses_configured_target_unless_manually_overridden(cx: &mut Tes
             (super::AUTO.0, super::CHINESE)
         );
         view.update(cx, |v, cx| {
-            super::select(&v.target, "French", w, cx);
+            super::select(&v.target, "Korean", w, cx);
             v.manual_target = true;
             v.submit(w, cx);
-            assert_eq!(v.request.as_ref().unwrap().target, "French");
+            assert_eq!(v.request.as_ref().unwrap().target, "Korean");
         });
     })
     .unwrap();
@@ -107,6 +107,34 @@ fn update_status_stays_visible_at_minimum_size(cx: &mut TestAppContext) {
             assert!(action.visible());
             assert!(action.bounds().right() <= px(540.));
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn disabling_default_source_falls_back_without_mutating_saved_preferences(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_window(cx);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            let groups = super::language::GROUPS;
+            assert_eq!(groups.iter().map(|g| g.1.len()).sum::<usize>(), 22);
+            assert_eq!(v.form.preferences(cx).enabled_sources.len(), 5);
+            for &(_, items) in groups {
+                v.toggle_sources(items, false, w, cx);
+            }
+            let p = v.form.preferences(cx);
+            assert_eq!(p.source, "Auto");
+            assert_eq!(super::picker_items(&p.enabled_sources, true).len(), 1);
+            assert!(p.target.is_empty());
+            v.toggle_sources(groups[1].1, true, w, cx);
+            v.toggle_sources(&groups[1].1[..1], false, w, cx);
+            let p = v.form.preferences(cx);
+            assert_eq!(p.enabled_sources.len(), 4);
+            assert_eq!(p.target, "Thai");
+            assert!(p.enabled_sources.contains("ms"));
+            assert!(!p.enabled_sources.contains("vi"));
+            assert_eq!(v.preferences.enabled_sources.len(), 5);
+        })
     })
     .unwrap();
 }

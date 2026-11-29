@@ -117,6 +117,9 @@ impl ModelPicker {
         let trigger = menu.focus_handle(cx);
         let mut was_open = false;
         cx.observe_in(&menu, window, move |this, menu, w, cx| {
+            if this.form.sync_effort(w, cx) {
+                cx.notify();
+            }
             let open = menu.focus_handle(cx) != trigger;
             if open == was_open {
                 return;
@@ -197,6 +200,7 @@ impl Translator {
     fn current_models(&self, cx: &App) -> Option<&Models> {
         let lookup = self.form.models.as_ref()?;
         (self.page == Page::Settings
+            && lookup.draft.provider == self.form.backend
             && lookup.draft.api_mode == self.form.api_mode(cx)
             && self.endpoint.read(cx).text() == lookup.draft.endpoint.as_str()
             && self.api_key.read(cx).text() == lookup.draft.api_key.as_str())
@@ -223,11 +227,13 @@ impl Translator {
             return;
         }
         let draft = Settings {
+            provider: self.form.backend,
             endpoint: self.endpoint.read(cx).value().to_string(),
             api_key: self.api_key.read(cx).value().to_string(),
             model: self.form.model.value(cx),
             api_mode: self.form.api_mode(cx),
             reasoning: self.form.reasoning(),
+            effort: self.form.effort(cx),
         };
         let state = match self.check_origin(&draft) {
             Err(error) => Models::Error(error),

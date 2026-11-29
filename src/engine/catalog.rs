@@ -1,135 +1,89 @@
-use super::PROVIDER_ERROR;
-use serde::Deserialize;
-use serde_json::Value;
+use super::{
+    Backend, Recovery, Settings, Url, gemini_config, model_spec, ollama_config, openai_config,
+    rig_http::Transport,
+};
+use rig::model::ModelInfo;
 use std::collections::HashSet;
 
-#[derive(Deserialize)]
-struct Catalog {
-    data: Option<Vec<Model>>,
-    error: Option<serde::de::IgnoredAny>,
+const INVALID: &str = "服务返回的模型列表格式无效。";
+
+fn specialized(kind: Option<&str>) -> bool {
+    matches!(
+        kind.map(str::to_ascii_lowercase).as_deref(),
+        Some(
+            "embedding"
+                | "image"
+                | "video"
+                | "audio"
+                | "speech"
+                | "transcription"
+                | "realtime"
+                | "rerank"
+                | "moderation"
+        )
+    )
 }
 
-#[derive(Deserialize)]
-struct Model {
-    id: Option<String>,
-    #[serde(default)]
-    architecture: Value,
-    #[serde(default)]
-    output_modalities: Value,
-    #[serde(default)]
-    supported_endpoint_types: Value,
-}
-
-fn exclusively(value: &Value, kinds: &[&str]) -> bool {
-    value.as_array().is_some_and(|items| {
-        !items.is_empty()
-            && items.iter().all(|v| {
-                v.as_str()
-                    .is_some_and(|s| kinds.iter().any(|kind| kind.eq_ignore_ascii_case(s.trim())))
-            })
-    })
-}
-
-impl Model {
-    fn translation_id(&self) -> Option<&str> {
-        let id = self.id.as_deref()?.trim();
-        if id.is_empty() || id.chars().any(char::is_control) {
-            return None;
-        }
-        let non_text = &["image", "audio", "video", "embedding", "embeddings"];
-        if exclusively(&self.output_modalities, non_text)
-            || exclusively(&self.architecture["output_modalities"], non_text)
-            || exclusively(
-                &self.supported_endpoint_types,
-                &[
-                    "openai-image",
-                    "images",
-                    "image-generation",
-                    "openai-embedding",
-                    "embeddings",
-                    "rerank",
-                    "moderations",
-                    "audio",
-                    "video",
-                ],
-            )
-        {
-            return None;
-        }
-        (!specialist_name(id)).then_some(id)
-    }
-}
-
-fn specialist_name(id: &str) -> bool {
-    let name = id
-        .rsplit('/')
-        .next()
-        .unwrap_or(id)
-        .to_ascii_lowercase()
-        .replace('_', "-");
-    let family = |prefix: &str| {
-        name.strip_prefix(prefix).is_some_and(|tail| {
-            tail.as_bytes()
-                .first()
-                .is_none_or(|c| !c.is_ascii_alphabetic())
+fn translation_candidate(model: &ModelInfo, backend: Backend) -> bool {
+    let id = model.id.trim();
+    !id.is_empty()
+        && !model.id.chars().any(char::is_control)
+        && !id
+            .rsplit('/')
+            .next()
+            .unwrap_or(id)
+            .to_ascii_lowercase()
+            .starts_with("gpt-image-")
+        && !specialized(model.r#type.as_deref())
+        && model_spec(backend, id).is_none_or(|spec| {
+            !specialized(spec.details.kind.as_deref())
+                && spec.input.text
+                && spec
+                    .details
+                    .output
+                    .as_ref()
+                    .is_none_or(|output| output.text)
         })
-    };
-    [
-        "gpt-image",
-        "chatgpt-image",
-        "dall-e",
-        "dalle",
-        "text-to-image",
-        "text-to-video",
-        "image-to-video",
-        "imagen",
-        "stable-diffusion",
-        "sdxl",
-        "flux",
-        "midjourney",
-        "seedream",
-        "sora",
-        "veo",
-        "whisper",
-        "bge",
-    ]
-    .iter()
-    .any(|prefix| family(prefix))
-        || name
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|part| {
-                matches!(
-                    part,
-                    "embedding"
-                        | "embeddings"
-                        | "embed"
-                        | "rerank"
-                        | "reranker"
-                        | "moderation"
-                        | "tts"
-                        | "asr"
-                        | "transcribe"
-                )
-            })
-        || (family("gemini") || family("qwen")) && name.split('-').any(|part| part == "image")
-        || family("gpt")
-            && name
-                .split('-')
-                .any(|part| matches!(part, "audio" | "realtime"))
 }
 
-pub(super) fn parse_models(bytes: &[u8]) -> Result<Vec<String>, String> {
-    let malformed = "服务返回的模型列表格式无效。";
-    let catalog: Catalog = serde_json::from_slice(bytes).map_err(|_| malformed)?;
-    if catalog.error.is_some() {
-        return Err(PROVIDER_ERROR.into());
-    }
-    let rows = catalog.data.ok_or(malformed)?;
+pub(super) async fn list(
+    settings: &Settings,
+    url: &Url,
+    recovery: &mut Recovery,
+) -> Result<Vec<String>, String> {
+    let http = Transport::new(url.clone(), settings)?;
+    let base = Some(super::endpoints::sdk_base(url));
+    let fetch = async {
+        let result = match settings.provider {
+            Backend::Ollama => {
+                ollama_config(&settings.api_key, base)
+                    .connect(http)
+                    .list_models()
+                    .await
+            }
+            Backend::Gemini => {
+                gemini_config(&settings.api_key, base)
+                    .connect(http)
+                    .list_models()
+                    .await
+            }
+            _ => {
+                openai_config(settings.provider, &settings.api_key, base)
+                    .connect(http)
+                    .list_models()
+                    .await
+            }
+        };
+        result.map_err(|err| super::errors::user_message(err, recovery, INVALID))
+    };
+    let models = tokio::time::timeout(std::time::Duration::from_secs(20), fetch)
+        .await
+        .map_err(|_| "模型列表请求超时。")??;
     let mut seen = HashSet::new();
-    Ok(rows
-        .iter()
-        .filter_map(Model::translation_id)
-        .filter(|id| seen.insert(*id))
-        .map(str::to_owned)
+    Ok(models
+        .into_iter()
+        .filter(|model| translation_candidate(model, settings.provider))
+        .map(|m| m.id.trim().to_owned())
+        .filter(|id| seen.insert(id.clone()))
         .collect())
 }

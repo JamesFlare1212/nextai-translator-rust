@@ -1,4 +1,7 @@
-use crate::engine::{ApiMode, Settings};
+use crate::{
+    engine::{ApiMode, Settings},
+    provider::{self, Backend},
+};
 
 pub const DEFAULT_FONT: &str = "MiSans";
 pub const DEFAULT_SIZE: u8 = 15;
@@ -33,6 +36,7 @@ pub struct Preferences {
     pub appearance: Appearance,
     pub target: String,
     pub source: String,
+    pub enabled_sources: std::collections::BTreeSet<String>,
     pub font_family: String,
     pub font_size: u8,
 }
@@ -43,6 +47,7 @@ impl Default for Preferences {
             appearance: Appearance::System,
             target: "Simplified Chinese".into(),
             source: "English".into(),
+            enabled_sources: ["zh", "zh-Hant", "ja", "ko", "en"].map(String::from).into(),
             font_family: DEFAULT_FONT.into(),
             font_size: DEFAULT_SIZE,
         }
@@ -69,31 +74,45 @@ pub struct Profiles {
 
 #[derive(Serialize, Deserialize)]
 struct Connection {
+    provider: Option<Backend>,
     endpoint: String,
     model: String,
     #[serde(default)]
     api_mode: ApiMode,
     #[serde(default)]
     reasoning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<rig::completion::Reasoning>,
     protected_key: Vec<u8>,
 }
 
 impl Connection {
     fn protect(s: &Settings) -> Result<Self, String> {
         Ok(Self {
+            provider: Some(s.provider),
             endpoint: s.endpoint.clone(),
             model: s.model.clone(),
             api_mode: s.api_mode,
             reasoning: s.reasoning,
+            effort: s.effort,
             protected_key: crypt(s.api_key.as_bytes(), true)?,
         })
     }
-    fn open(self) -> Result<Settings, String> {
+    fn open(mut self, profile: &str) -> Result<Settings, String> {
+        let provider = self
+            .provider
+            .unwrap_or_else(|| provider::migrate(profile, &mut self.endpoint));
         Ok(Settings {
+            provider,
             endpoint: self.endpoint,
             model: self.model,
-            api_mode: self.api_mode,
+            api_mode: if provider.native_only() {
+                ApiMode::ChatCompletions
+            } else {
+                self.api_mode
+            },
             reasoning: self.reasoning,
+            effort: self.effort,
             api_key: String::from_utf8(crypt(&self.protected_key, false)?)
                 .map_err(|_| "无法读取已保存的 API 密钥。")?,
         })
@@ -168,18 +187,36 @@ fn read_at(path: &Path) -> Result<(Settings, Preferences, Profiles), String> {
     if preferences.font_family.trim().is_empty() {
         preferences.font_family = DEFAULT_FONT.into();
     }
-    Ok((
-        stored.connection.open()?,
-        preferences,
-        Profiles {
-            active: stored.active_provider,
-            others: stored
-                .other_providers
-                .into_iter()
-                .map(|(name, s)| Ok((name, s.open()?)))
-                .collect::<Result<_, String>>()?,
-        },
-    ))
+    let mut occupied: std::collections::HashSet<_> =
+        stored.other_providers.keys().cloned().collect();
+    occupied.insert(stored.active_provider.clone());
+    let mut open = |name: String, connection: Connection| -> Result<_, String> {
+        let settings = connection.open(&name)?;
+        let slot = if name.is_empty() {
+            settings.provider.name().into()
+        } else if settings.provider == Backend::Custom
+            && provider::PROVIDERS.iter().any(|p| p.name == name)
+        {
+            let base = format!("{name}（兼容配置）");
+            let mut slot = base.clone();
+            let mut n = 2;
+            while !occupied.insert(slot.clone()) {
+                slot = format!("{base} {n}");
+                n += 1;
+            }
+            slot
+        } else {
+            name
+        };
+        Ok((slot, settings))
+    };
+    let (active, settings) = open(stored.active_provider, stored.connection)?;
+    let others = stored
+        .other_providers
+        .into_iter()
+        .map(|(name, s)| open(name, s))
+        .collect::<Result<_, _>>()?;
+    Ok((settings, preferences, Profiles { active, others }))
 }
 
 fn write_at(
@@ -237,12 +274,18 @@ mod tests {
         s.reasoning = true;
         s.api_mode = ApiMode::Responses;
         s.api_key = "synthetic-key-123".to_owned();
-        s.model = "local-model".into();
+        s.model = "gpt-6-luna".into();
+        s.effort = Some(rig::completion::Effort::Medium.into());
+        s.provider = Backend::OpenAI;
         profiles.active = "OpenAI".into();
+        let budget = Some(rig::completion::Reasoning::Budget { tokens: 2048 });
         profiles.others.insert(
-            "DeepSeek".into(),
+            "Gemini".into(),
             Settings {
+                provider: Backend::Gemini,
+                model: "gemini-2.5-flash".into(),
                 api_key: "other-secret".into(),
+                effort: budget,
                 ..s.clone()
             },
         );
@@ -251,10 +294,14 @@ mod tests {
         assert!(!fs::read_to_string(&path).unwrap().contains(&s.api_key));
         let (saved, actual, loaded) = read_at(&path).unwrap();
         assert_eq!(loaded.active, "OpenAI");
-        assert!(loaded.others["DeepSeek"].api_key == "other-secret");
+        assert_eq!(saved.provider, Backend::OpenAI);
+        assert_eq!(loaded.others["Gemini"].provider, Backend::Gemini);
+        assert!(loaded.others["Gemini"].api_key == "other-secret");
         assert_eq!(actual, preferences);
         assert_eq!(saved.api_mode, ApiMode::Responses);
         assert!(saved.reasoning);
+        assert_eq!(saved.effort, s.effort);
+        assert_eq!(loaded.others["Gemini"].effort, budget);
         assert_eq!(
             (saved.model, saved.api_key),
             (s.model.clone(), s.api_key.clone())
@@ -270,15 +317,82 @@ mod tests {
         let path = dir.path().join("settings.json");
         fs::write(&path, r#"{"endpoint":"https://example.org/v1/chat/completions","model":"my-model","protected_key":[],"preferences":{"appearance":"dark","target":"French"}}"#).unwrap();
         let (settings, prefs, _) = read_at(&path).unwrap();
+        assert_eq!(settings.provider, Backend::Custom);
         assert_eq!(settings.model, "my-model");
         assert_eq!(settings.api_mode, ApiMode::ChatCompletions);
         assert!(!settings.reasoning);
+        assert_eq!(settings.effort, None);
         assert_eq!(prefs.target, "French");
         assert_eq!(prefs.source, "English");
         assert_eq!(
             (prefs.font_family.as_str(), prefs.font_size),
             ("MiSans", 15)
         );
+    }
+
+    #[test]
+    fn legacy_connections_migrate_by_both_profile_and_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let legacy = |endpoint: &str| {
+            serde_json::json!({
+                "endpoint": endpoint, "model": "kept", "api_mode": "responses_ws", "protected_key": []
+            })
+        };
+        for (profile, old, new) in [
+            (
+                Backend::Gemini,
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                "https://generativelanguage.googleapis.com/v1beta",
+            ),
+            (
+                Backend::Ollama,
+                "http://127.0.0.1:11434/v1/chat/completions",
+                "http://127.0.0.1:11434",
+            ),
+        ] {
+            for (slot, url, backend, expected) in [
+                (profile.name(), old, profile, new),
+                (profile.name(), new, profile, new),
+                (
+                    profile.name(),
+                    "https://gateway.test/v1",
+                    Backend::Custom,
+                    "https://gateway.test/v1",
+                ),
+                (provider::CUSTOM, old, Backend::Custom, old),
+            ] {
+                let mut record = legacy(url);
+                record["active_provider"] = slot.into();
+                fs::write(&path, record.to_string()).unwrap();
+                let (active, _, active_profiles) = read_at(&path).unwrap();
+                let mut other = legacy("https://example.org");
+                other["other_providers"] = serde_json::json!({slot: legacy(url)});
+                fs::write(&path, other.to_string()).unwrap();
+                let (_, _, profiles) = read_at(&path).unwrap();
+                let label = if slot == profile.name() && backend == Backend::Custom {
+                    format!("{slot}（兼容配置）")
+                } else {
+                    slot.into()
+                };
+                assert_eq!(active_profiles.active, label);
+                for s in [&active, &profiles.others[&label]] {
+                    assert_eq!(s.provider, backend);
+                    assert_eq!(s.endpoint, expected);
+                    assert_eq!(s.model, "kept");
+                    assert_eq!(
+                        s.api_mode,
+                        if backend.native_only() {
+                            ApiMode::ChatCompletions
+                        } else {
+                            ApiMode::ResponsesWs
+                        }
+                    );
+                }
+            }
+            fs::write(&path, legacy(old).to_string()).unwrap();
+            assert_eq!(read_at(&path).unwrap().0.provider, profile);
+        }
     }
 
     #[test]

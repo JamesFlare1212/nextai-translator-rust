@@ -1,19 +1,16 @@
 mod catalog;
-mod responses;
-mod sdk_http;
+mod completion;
+mod endpoints;
+mod errors;
+mod reasoning;
+mod rig_http;
+mod translation;
 mod websocket;
 
-use async_openai::types::{
-    chat::{
-        ChatCompletionRequestSystemMessage, ChatCompletionRequestUserMessage,
-        CreateChatCompletionRequest, FinishReason, ReasoningEffort,
-    },
-    responses::{CreateResponse, Reasoning},
-};
-use catalog::parse_models;
-use futures_util::StreamExt;
-use reqwest::{Client, RequestBuilder, Response, Url};
-use responses::Responses;
+use crate::provider::Backend;
+use endpoints::{api_base, gemini_config, ollama_config, openai_config};
+pub(crate) use reasoning::{model_spec, reasoning_choices, selected_effort};
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, time::Duration};
 use tokio::sync::watch;
@@ -21,16 +18,11 @@ use tokio::sync::watch;
 const CANCELLED: &str = "翻译已停止。";
 const EMPTY: &str = "模型未返回译文。";
 const PROVIDER_ERROR: &str = "翻译服务返回错误。";
-const MALFORMED: &str = "服务返回的数据不符合所选 OpenAI 流式协议，请检查服务地址和 API 协议。";
-const REFUSED: &str = "模型拒绝翻译这段文字。";
+const MALFORMED: &str = "服务返回的数据不符合所选流式协议，请检查服务地址和 API 协议。";
+const INVALID_UTF8: &str = "服务返回了无效的 UTF-8，已停止翻译。";
 const TRUNCATED: &str = "已达到模型的输出上限，译文被截断。";
 const FILTERED: &str = "服务的内容过滤器阻止了此次翻译。";
 const INCOMPLETE: &str = "连接提前结束，译文可能不完整。";
-const TOO_LARGE: &str = "翻译结果过长，请分段提交。";
-const MAX_RESPONSE: usize = 16 * 1024 * 1024;
-const MAX_EVENT: usize = 1024 * 1024;
-const MAX_MODELS_BODY: usize = 2 * 1024 * 1024;
-
 #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiMode {
@@ -40,32 +32,27 @@ pub enum ApiMode {
     ResponsesWs,
 }
 
-impl ApiMode {
-    fn path(self) -> &'static str {
-        match self {
-            Self::ChatCompletions => "chat/completions",
-            Self::Responses | Self::ResponsesWs => "responses",
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct Settings {
+    pub provider: Backend,
     pub endpoint: String,
     pub model: String,
     pub api_key: String,
     pub api_mode: ApiMode,
     pub reasoning: bool,
+    pub effort: Option<rig::completion::Reasoning>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            provider: Backend::Custom,
             endpoint: "https://new-api.jamesflare.com".into(),
             model: "gpt-6-luna".into(),
             api_key: String::new(),
             api_mode: ApiMode::default(),
             reasoning: false,
+            effort: None,
         }
     }
 }
@@ -83,71 +70,20 @@ fn validated_url(settings: &Settings) -> Result<Url, String> {
     if settings.model.trim().is_empty() || settings.model.chars().any(char::is_control) {
         return Err("请输入有效的模型名称。".into());
     }
-    api_url(settings, settings.api_mode.path())
-}
-
-fn api_url(settings: &Settings, route: &str) -> Result<Url, String> {
-    if !settings
-        .api_key
-        .trim()
-        .bytes()
-        .all(|b| b.is_ascii_graphic())
-    {
-        return Err("API 密钥含有空格或无效字符。".into());
-    }
-    resolve_url(&settings.endpoint, route)
-}
-
-pub fn endpoint_hint(endpoint: &str, mode: ApiMode) -> Option<String> {
-    let url = resolve_url(endpoint, mode.path()).ok()?;
-    let original = Url::parse(endpoint.trim()).ok()?;
-    if original == url {
-        return None;
-    }
-    if original.query().is_none() {
-        let path = if original.path() == "/" && !endpoint.trim().ends_with('/') {
-            ""
-        } else {
-            original.path()
-        };
-        if let Some(suffix) = url.path().strip_prefix(path) {
-            return Some(suffix.into());
+    if settings.provider == Backend::Gemini {
+        let model = settings.model.trim();
+        let model = model.strip_prefix("models/").unwrap_or(model);
+        let key = settings.api_key.trim();
+        if matches!(model, "" | "." | "..")
+            || !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+            || (!key.is_empty() && model.contains(key))
+        {
+            return Err("请输入有效的 Gemini 模型名称。".into());
         }
     }
-    Some(format!(" → {}", url.path()))
-}
-
-fn resolve_url(endpoint: &str, route: &str) -> Result<Url, String> {
-    let mut url = Url::parse(endpoint.trim()).map_err(|_| "请输入有效的 API 地址。")?;
-    if url.host_str().is_none() {
-        return Err("API 地址缺少主机名。".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
-        return Err("API 地址不能包含用户名、密码或片段标识。".into());
-    }
-    if url.query_pairs().any(|(name, _)| {
-        let name = name.to_ascii_lowercase();
-        ["key", "token", "secret", "auth", "password", "signature"]
-            .iter()
-            .any(|p| name.contains(p))
-            || name == "sig"
-    }) {
-        return Err("请在 API 密钥栏填写凭据，不要放在地址中。".into());
-    }
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback(&url)) {
-        return Err("远程服务必须使用 HTTPS；只有本机地址可使用 HTTP。".into());
-    }
-    let path = url.path().trim_end_matches('/');
-    let base = if path.is_empty() {
-        "/v1"
-    } else {
-        path.strip_suffix("/chat/completions")
-            .or_else(|| path.strip_suffix("/responses"))
-            .or_else(|| path.strip_suffix("/models"))
-            .unwrap_or(path)
-    };
-    url.set_path(&format!("{base}/{route}"));
-    Ok(url)
+    api_base(settings)
 }
 
 pub(crate) fn possible_word(text: &str) -> bool {
@@ -211,13 +147,13 @@ fn run_translation(
 }
 
 #[cfg(test)]
-pub fn translate(
+pub fn translate_once(
     settings: &Settings,
     source: &str,
     target: &str,
     text: &str,
     cancel: &watch::Receiver<bool>,
-    on_delta: impl FnMut(&str),
+    update: impl FnMut(StreamUpdate<'_>),
 ) -> Result<(), String> {
     run_translation(
         cancel,
@@ -227,7 +163,7 @@ pub fn translate(
             target,
             text,
             cancel,
-            on_delta,
+            update,
             &mut Recovery::None,
         ),
     )
@@ -261,7 +197,7 @@ pub fn translate_with_recovery(
             target,
             text,
             cancel,
-            |s| update(StreamUpdate::Append(s)),
+            &mut update,
             &mut recovery,
         )
         .await;
@@ -278,11 +214,10 @@ pub fn translate_with_recovery(
             target,
             text,
             cancel,
-            |s| {
-                update(if std::mem::take(&mut replace) {
-                    StreamUpdate::Replace(s)
-                } else {
-                    StreamUpdate::Append(s)
+            |event| {
+                update(match (std::mem::take(&mut replace), event) {
+                    (true, StreamUpdate::Append(text)) => StreamUpdate::Replace(text),
+                    (_, event) => event,
                 });
             },
             &mut Recovery::None,
@@ -298,12 +233,12 @@ async fn translate_attempt(
     target: &str,
     text: &str,
     cancel: &watch::Receiver<bool>,
-    mut on_delta: impl FnMut(&str),
+    mut update: impl FnMut(StreamUpdate<'_>),
     recovery: &mut Recovery,
 ) -> Result<(), String> {
     check_cancel(cancel)?;
     let url = validated_url(settings)?;
-    let (source, target, model) = (source.trim(), target.trim(), settings.model.trim());
+    let (source, target) = (source.trim(), target.trim());
     if source.is_empty() || target.is_empty() || target.eq_ignore_ascii_case("Auto") {
         return Err("请选择原文和译文语言。".into());
     }
@@ -311,131 +246,20 @@ async fn translate_attempt(
         return Err("请输入要翻译的文本。".into());
     }
     let prompt = translation_prompt(source, target, text);
-    let effort = if settings.reasoning {
-        Some(ReasoningEffort::Medium)
-    } else if supports_no_reasoning(model) {
-        Some(ReasoningEffort::None)
-    } else {
-        None
-    };
-    let mut seen_text = false;
-    let mut emit = |s: &str| -> Result<(), String> {
-        check_cancel(cancel)?;
-        if !s.is_empty() {
-            on_delta(s);
-            seen_text = true;
-        }
-        check_cancel(cancel)
-    };
-    match settings.api_mode {
-        ApiMode::ChatCompletions => {
-            let request = CreateChatCompletionRequest {
-                model: model.into(),
-                messages: vec![
-                    ChatCompletionRequestSystemMessage::from(prompt).into(),
-                    ChatCompletionRequestUserMessage::from(text).into(),
-                ],
-                reasoning_effort: effort,
-                ..Default::default()
-            };
-            let (sdk, wire) = sdk_http::sdk_client(url, settings)?;
-            let mut stream = sdk
-                .chat()
-                .create_stream(request)
-                .await
-                .map_err(|e| wire.error(e, recovery))?;
-            let mut stopped = false;
-            let mut after_stop = Recovery::None;
-            while let Some(item) = stream.next().await {
-                let chunk = item
-                    .map_err(|e| wire.error(e, if stopped { &mut after_stop } else { recovery }))?;
-                if chunk.object != "chat.completion.chunk" {
-                    return Err(MALFORMED.into());
-                }
-                let Some(choice) = chunk.choices.into_iter().find(|c| c.index == 0) else {
-                    continue;
-                };
-                if stopped {
-                    return Err(MALFORMED.into());
-                }
-                if choice.delta.refusal.is_some_and(|s| !s.is_empty()) {
-                    return Err(REFUSED.into());
-                }
-                if let Some(content) = choice.delta.content {
-                    emit(&content)?;
-                }
-                match choice.finish_reason {
-                    Some(FinishReason::Stop) => stopped = true,
-                    Some(FinishReason::Length) => return Err(TRUNCATED.into()),
-                    Some(FinishReason::ContentFilter) => return Err(FILTERED.into()),
-                    Some(_) => return Err("模型在译文完成前停止输出。".into()),
-                    None => {}
-                }
-            }
-            wire.check(if stopped { &mut after_stop } else { recovery })?;
-            if !stopped {
-                return Err(INCOMPLETE.into());
-            }
-            if !seen_text {
-                return Err(EMPTY.into());
-            }
-            Ok(())
-        }
-        ApiMode::Responses => {
-            let request = responses_body(model, prompt, text, effort);
-            let (sdk, wire) = sdk_http::sdk_client(url, settings)?;
-            let mut stream = sdk
-                .responses()
-                .create_stream(request)
-                .await
-                .map_err(|e| wire.error(e, recovery))?;
-            let mut answer = Responses::default();
-            while let Some(item) = stream.next().await {
-                let event = item.map_err(|e| wire.error(e, recovery))?;
-                if answer.event(event, &mut emit)? {
-                    return Ok(());
-                }
-            }
-            wire.check(recovery)?;
-            Err(INCOMPLETE.into())
-        }
-        ApiMode::ResponsesWs => {
-            let request = responses_body(model, prompt, text, effort);
-            websocket::translate(url, settings, request, cancel, emit, recovery).await
-        }
-    }
-}
-
-fn responses_body(
-    model: &str,
-    prompt: String,
-    text: &str,
-    effort: Option<ReasoningEffort>,
-) -> CreateResponse {
-    CreateResponse {
-        model: Some(model.into()),
-        input: text.into(),
-        instructions: Some(prompt),
-        reasoning: effort.map(|effort| Reasoning {
-            effort: Some(effort),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
-
-fn supports_no_reasoning(model: &str) -> bool {
-    let model = model.strip_prefix("openai/").unwrap_or(model);
-    let family = model.split('-').nth(1).unwrap_or("");
-    model == "gpt-6-luna"
-        || (model.starts_with("gpt-5.")
-            && family
-                .strip_prefix("5.")
-                .and_then(|minor| minor.parse::<u32>().ok())
-                .is_some_and(|minor| minor > 0)
-            && !model
-                .split('-')
-                .any(|s| matches!(s, "pro" | "codex" | "chat")))
+    translation::translate(
+        settings,
+        url,
+        prompt,
+        text,
+        cancel,
+        |event| {
+            check_cancel(cancel)?;
+            update(event);
+            check_cancel(cancel)
+        },
+        recovery,
+    )
+    .await
 }
 
 fn network_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -448,15 +272,12 @@ fn network_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|_| "无法启动网络线程。".into())
 }
 
-fn client(url: &Url, timeout: Option<Duration>) -> Result<Client, String> {
+fn client(url: &Url) -> Result<Client, String> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(120))
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(timeout) = timeout {
-        builder = builder.timeout(timeout);
-    }
     if loopback(url) {
         builder = builder.no_proxy();
         if url.host_str() == Some("localhost") {
@@ -472,85 +293,25 @@ fn client(url: &Url, timeout: Option<Duration>) -> Result<Client, String> {
     builder.build().map_err(|_| "无法初始化网络连接。".into())
 }
 
-async fn send(
-    mut request: RequestBuilder,
-    settings: &Settings,
-    recovery: &mut Recovery,
-) -> Result<Response, String> {
-    if !settings.api_key.trim().is_empty() {
-        request = request.bearer_auth(settings.api_key.trim());
-    }
-    let response = request.send().await.map_err(|e| {
-        if e.is_connect() {
-            *recovery = Recovery::Interrupted;
-        }
-        network_error(e)
-    })?;
-    let status = response.status();
-    if matches!(status.as_u16(), 502..=504)
-        && !response
-            .headers()
-            .contains_key(reqwest::header::RETRY_AFTER)
-    {
-        *recovery = Recovery::Interrupted;
-    }
-    if status.is_success() {
-        return Ok(response);
-    }
-    let hint = match status.as_u16() {
-        300..=399 => "不跟随重定向，请填写服务的最终地址。",
-        401 | 403 => "请检查 API 密钥和模型访问权限。",
-        404 => "请检查 API 地址和模型名称。",
-        502..=504 => "服务网关暂时不可用，请稍后重试。",
-        429 => "请求过于频繁或额度不足，请检查配额后重试。",
-        _ => "翻译服务拒绝了此次请求。",
-    };
-    Err(format!("HTTP {}. {hint}", status.as_u16()))
-}
-
 pub fn list_models(settings: &Settings) -> Result<Vec<String>, String> {
-    let url = api_url(settings, "models")?;
+    let url = api_base(settings)?;
     let runtime = network_runtime()?;
     let result = runtime.block_on(async {
-        let client = client(&url, Some(Duration::from_secs(20)))?;
-        let get = || {
-            client
-                .get(url.clone())
-                .header(reqwest::header::ACCEPT, "application/json")
-        };
         let mut recovery = Recovery::None;
-        let mut response = match send(get(), settings, &mut recovery).await {
+        match catalog::list(settings, &url, &mut recovery).await {
             Err(_) if recovery == Recovery::Interrupted => {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                send(get(), settings, &mut recovery).await?
+                catalog::list(settings, &url, &mut Recovery::None).await
             }
-            result => result?,
-        };
-        let mut document = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
-            if chunk.len() > MAX_MODELS_BODY - document.len() {
-                return Err("模型列表过长。".into());
-            }
-            document.extend_from_slice(&chunk);
+            result => result,
         }
-        parse_models(&document)
     });
     runtime.shutdown_background();
     result
 }
 
-fn network_error(error: reqwest::Error) -> String {
-    if error.is_timeout() {
-        "翻译服务响应超时。"
-    } else if error.is_connect() {
-        "无法连接翻译服务，请检查地址和网络。"
-    } else if error.is_builder() {
-        "请求设置无效，请检查地址和密钥。"
-    } else {
-        "翻译请求失败，请检查网络和服务地址。"
-    }
-    .into()
-}
+#[cfg(test)]
+mod provider_tests;
 
 #[cfg(test)]
 #[path = "engine/tests.rs"]

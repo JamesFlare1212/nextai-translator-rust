@@ -3,7 +3,7 @@ mod language;
 mod preferences;
 mod typography;
 mod updates;
-use language::{AUTO, CHINESE, ENGLISH, LANGUAGES, Language, automatic_target, language};
+use language::{AUTO, CHINESE, ENGLISH, Language, automatic_target, detect, language, languages};
 
 use crate::{
     config,
@@ -36,31 +36,51 @@ gpui_kit::actions!(translator, [OpenSettings, GoBack]);
 type Choices = SearchableVec<Language>;
 type Picker = Entity<SelectState<Choices>>;
 
-fn picker(source: bool, window: &mut Window, cx: &mut App) -> Picker {
-    let items: Vec<_> = source
+type EnabledSources = std::collections::BTreeSet<String>;
+fn enabled_languages(enabled: &EnabledSources) -> impl Iterator<Item = Language> {
+    languages().filter(|l| enabled.contains(l.2))
+}
+fn picker_items(enabled: &EnabledSources, source: bool) -> Vec<Language> {
+    source
         .then_some(AUTO)
         .into_iter()
-        .chain(
-            LANGUAGES
-                .iter()
-                .copied()
-                .filter(|l| !source || l.2.is_none()),
-        )
-        .collect();
-    let ix = if source {
-        0
-    } else {
-        items.iter().position(|l| l.0 == CHINESE).unwrap()
-    };
-    cx.new(|cx| {
-        SelectState::new(
-            Choices::new(items),
-            Some(IndexPath::default().row(ix)),
-            window,
-            cx,
-        )
-        .searchable(true)
-    })
+        .chain(enabled_languages(enabled))
+        .collect()
+}
+fn allowed_source(enabled: &EnabledSources, name: &str) -> &'static str {
+    enabled_languages(enabled)
+        .find(|l| l.0 == name)
+        .map_or(AUTO.0, |l| l.0)
+}
+fn preferred_target(enabled: &EnabledSources, name: &str, avoid: &str) -> Option<&'static str> {
+    let find = |n: &str| enabled_languages(enabled).find(|l| l.0 == n);
+    find(name)
+        .or_else(|| enabled_languages(enabled).find(|l| l.0 != avoid))
+        .or_else(|| enabled_languages(enabled).next())
+        .map(|l| l.0)
+}
+fn refresh_picker(
+    p: &Picker,
+    enabled: &EnabledSources,
+    source: bool,
+    name: &str,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    let items = picker_items(enabled, source);
+    let index = items
+        .iter()
+        .position(|l| l.0 == name)
+        .or_else(|| (!items.is_empty()).then_some(0));
+    p.update(cx, |s, cx| {
+        s.set_items(Choices::new(items), w, cx);
+        s.set_selected_index(index.map(|i| IndexPath::default().row(i)), w, cx)
+    });
+}
+fn picker(enabled: &EnabledSources, source: bool, window: &mut Window, cx: &mut App) -> Picker {
+    let items = picker_items(enabled, source);
+    let ix = (!items.is_empty()).then_some(IndexPath::default().row(0));
+    cx.new(|cx| SelectState::new(Choices::new(items), ix, window, cx).searchable(true))
 }
 
 fn select(picker: &Picker, value: &'static str, window: &mut Window, cx: &mut App) {
@@ -181,7 +201,7 @@ impl Translator {
         cx: &mut Context<Self>,
         loaded: Result<(Settings, config::Preferences, config::Profiles), String>,
     ) -> Self {
-        let ((settings, preferences, profiles), notice) = match loaded {
+        let ((settings, mut preferences, profiles), notice) = match loaded {
             Ok(s) => (s, None),
             Err(e) => (Default::default(), Some(e)),
         };
@@ -196,14 +216,23 @@ impl Translator {
                 .submit_on_enter(true)
                 .placeholder("输入要翻译的文本…")
         });
-        let source = picker(true, window, cx);
-        let target = picker(false, window, cx);
-        select(
-            &target,
-            language(&preferences.target).map_or(CHINESE, |l| l.0),
-            window,
-            cx,
-        );
+        preferences.source =
+            allowed_source(&preferences.enabled_sources, &preferences.source).into();
+        preferences.target = preferred_target(
+            &preferences.enabled_sources,
+            &preferences.target,
+            &preferences.source,
+        )
+        .unwrap_or("")
+        .into();
+        if preferences.source == preferences.target {
+            preferences.source = AUTO.0.into();
+        }
+        let source = picker(&preferences.enabled_sources, true, window, cx);
+        let target = picker(&preferences.enabled_sources, false, window, cx);
+        if let Some(l) = language(&preferences.target) {
+            select(&target, l.0, window, cx);
+        }
         let mut form = preferences::OptionsForm::new(&settings, &preferences, window, cx);
         form.reset(&settings, &preferences, &profiles, window, cx);
         preferences::apply(preferences.appearance, window, cx);
@@ -320,10 +349,6 @@ impl Translator {
         cx.notify();
     }
 
-    fn classify(&self, text: &str) -> language::Decision {
-        language::classify(text, &self.preferences.source, &self.preferences.target)
-    }
-
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
         if text.trim().is_empty() {
@@ -335,36 +360,34 @@ impl Translator {
             .selected_value()
             .copied()
             .unwrap_or(AUTO.0);
-        let decision = if self.auto_source {
-            let decision = self.classify(&text);
+        let detected = if self.auto_source {
+            let detected = detect(&text);
             select(
                 &self.source,
-                decision.source().unwrap_or(AUTO.0),
+                allowed_source(
+                    &self.preferences.enabled_sources,
+                    detected.unwrap_or(AUTO.0),
+                ),
                 window,
                 cx,
             );
-            decision
+            detected
         } else {
-            language::Decision::Detected(source)
+            Some(source)
         };
-        let detected = decision.source();
+        let Some(current) = self.target.read(cx).selected_value().copied() else {
+            self.notice = Some("请先在设置中启用至少一种语言。".into());
+            cx.notify();
+            return;
+        };
         let target = if self.manual_target {
-            self.target
-                .read(cx)
-                .selected_value()
-                .copied()
-                .unwrap_or(CHINESE)
+            current
         } else {
-            let preferred = language(&self.preferences.target).map_or(CHINESE, |l| l.0);
-            let target = if decision == language::Decision::PreferTarget {
-                preferred
-            } else {
-                automatic_target(
-                    detected,
-                    preferred,
-                    language(&self.preferences.source).map_or(ENGLISH, |l| l.0),
-                )
-            };
+            let target = automatic_target(
+                detected,
+                language(&self.preferences.target).map_or(CHINESE, |l| l.0),
+                self.reverse_language(),
+            );
             select(&self.target, target, window, cx);
             target
         };
@@ -381,6 +404,11 @@ impl Translator {
 
     fn retry(&mut self, cx: &mut Context<Self>) {
         if let Some(request) = self.request.clone() {
+            if allowed_source(&self.preferences.enabled_sources, request.target) == AUTO.0 {
+                self.notice = Some("原目标语言已关闭，请重新选择目标语言后翻译。".into());
+                cx.notify();
+                return;
+            }
             self.start(request, cx);
         }
     }
@@ -508,6 +536,18 @@ impl Translator {
         };
     }
 
+    fn reverse_language(&self) -> &'static str {
+        let preferred = &self.preferences.target;
+        let default = if self.preferences.source != AUTO.0 {
+            &self.preferences.source
+        } else if preferred != ENGLISH {
+            ENGLISH
+        } else {
+            CHINESE
+        };
+        preferred_target(&self.preferences.enabled_sources, default, preferred).unwrap_or("")
+    }
+
     fn swap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
         let old_source = self
@@ -516,12 +556,9 @@ impl Translator {
             .selected_value()
             .copied()
             .unwrap_or(AUTO.0);
-        let old_target = self
-            .target
-            .read(cx)
-            .selected_value()
-            .copied()
-            .unwrap_or(CHINESE);
+        let Some(old_target) = self.target.read(cx).selected_value().copied() else {
+            return;
+        };
         let translated_current =
             self.status == Status::Done && self.request.as_ref().is_some_and(|r| r.text == text);
         let reverse = if old_source != AUTO.0 {
@@ -530,23 +567,28 @@ impl Translator {
             Some(automatic_target(
                 Some(old_target),
                 language(&self.preferences.target).map_or(CHINESE, |l| l.0),
-                language(&self.preferences.source).map_or(ENGLISH, |l| l.0),
+                self.reverse_language(),
             ))
         } else if translated_current {
             self.request.as_ref().and_then(|r| r.detected)
         } else {
-            self.classify(&text).source()
+            detect(&text)
         };
         let Some(target) = reverse else {
             self.notice = Some("请先选择原文语言，再交换方向。".into());
             cx.notify();
             return;
         };
-        let source = language(old_target).and_then(|l| l.2).unwrap_or(old_target);
+        if allowed_source(&self.preferences.enabled_sources, target) == AUTO.0 {
+            self.notice = Some("请先在设置中启用要交换到的目标语言。".into());
+            cx.notify();
+            return;
+        }
+        let source = allowed_source(&self.preferences.enabled_sources, old_target);
         select(&self.source, source, window, cx);
         select(&self.target, target, window, cx);
         self.manual_target = true;
-        self.auto_source = false;
+        self.auto_source = source == AUTO.0;
         if translated_current {
             self.editor
                 .update(cx, |s, cx| s.set_value(self.output.clone(), window, cx));
@@ -581,11 +623,13 @@ impl Translator {
 
     fn draft(&self, cx: &App) -> Settings {
         Settings {
+            provider: self.form.backend,
             endpoint: self.endpoint.read(cx).value().trim().into(),
             model: self.form.model_name(cx),
             api_key: self.api_key.read(cx).value().trim().into(),
             api_mode: self.form.api_mode(cx),
             reasoning: self.form.reasoning(),
+            effort: self.form.effort(cx),
         }
     }
 
@@ -626,16 +670,37 @@ impl Translator {
         match config::save(&settings, &prefs, profiles) {
             Ok(()) => {
                 self.profiles = profiles.clone();
-                if prefs.target != self.preferences.target
-                    || prefs.source != self.preferences.source
-                {
-                    self.manual_target = false;
-                    select(
+                let changed = self.preferences.enabled_sources != prefs.enabled_sources;
+                let defaults = prefs.target != self.preferences.target
+                    || prefs.source != self.preferences.source;
+                if changed || defaults {
+                    let current = self.target.read(cx).selected_value().copied().unwrap_or("");
+                    if defaults || allowed_source(&prefs.enabled_sources, current) == AUTO.0 {
+                        self.manual_target = false;
+                    }
+                    refresh_picker(
                         &self.target,
-                        language(&prefs.target).map_or(CHINESE, |l| l.0),
+                        &prefs.enabled_sources,
+                        false,
+                        if self.manual_target {
+                            current
+                        } else {
+                            &prefs.target
+                        },
                         window,
                         cx,
                     );
+                }
+                if changed {
+                    let selected = self
+                        .source
+                        .read(cx)
+                        .selected_value()
+                        .copied()
+                        .unwrap_or(AUTO.0);
+                    let next = allowed_source(&prefs.enabled_sources, selected);
+                    refresh_picker(&self.source, &prefs.enabled_sources, true, next, window, cx);
+                    self.auto_source |= next == AUTO.0;
                 }
                 preferences::apply(prefs.appearance, window, cx);
                 typography::apply(&prefs, cx);
@@ -683,16 +748,16 @@ impl Translator {
             return;
         };
         self.reset();
-        let source = language(&entry.source)
-            .map(|l| l.2.unwrap_or(l.0))
-            .unwrap_or(AUTO.0);
+        let source = allowed_source(&self.preferences.enabled_sources, &entry.source);
         let target = language(&entry.target).map(|l| l.0).unwrap_or(CHINESE);
         select(&self.source, source, window, cx);
-        select(&self.target, target, window, cx);
+        if let Some(next) = preferred_target(&self.preferences.enabled_sources, target, source) {
+            select(&self.target, next, window, cx);
+        }
         self.manual_target = true;
         self.auto_source = source == AUTO.0;
         let detected = if source == AUTO.0 {
-            self.classify(&entry.original).source()
+            detect(&entry.original)
         } else {
             Some(source)
         };
@@ -1211,16 +1276,14 @@ mod interaction_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::language::detect;
-    use super::{CHINESE, ENGLISH, LANGUAGES, automatic_target, language};
+    use super::{CHINESE, ENGLISH, automatic_target, detect, language, languages};
     #[test]
     fn languages_match_their_reverse_and_auto_directions() {
-        for lang in LANGUAGES {
-            assert!(language(lang.2.unwrap_or(lang.0)).unwrap().2.is_none());
-            assert_eq!(
-                LANGUAGES.iter().filter(|other| other.0 == lang.0).count(),
-                1
-            );
+        assert_eq!(languages().count(), 22);
+        assert!(language("English (US)").is_none());
+        for lang in languages() {
+            assert_eq!(language(lang.0).unwrap().1, lang.1);
+            assert_eq!(languages().filter(|other| other.0 == lang.0).count(), 1);
         }
         assert_eq!(
             automatic_target(detect("这是用于检测语言的中文句子。"), CHINESE, ENGLISH),

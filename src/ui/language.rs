@@ -1,6 +1,3 @@
-mod wordfreq;
-pub(super) use wordfreq::{Decision, classify};
-
 use gpui_kit::{SharedString, component::select::SelectItem};
 use std::{collections::HashMap, sync::LazyLock};
 use unicode_script::{Script, UnicodeScript};
@@ -9,7 +6,7 @@ use unicode_script::{Script, UnicodeScript};
 pub(super) struct Language(
     pub(super) &'static str,
     pub(super) &'static str,
-    pub(super) Option<&'static str>,
+    pub(super) &'static str,
 );
 
 impl SelectItem for Language {
@@ -22,97 +19,65 @@ impl SelectItem for Language {
     }
     fn matches(&self, query: &str) -> bool {
         let query = query.to_lowercase();
-        self.0.to_lowercase().contains(&query) || self.1.to_lowercase().contains(&query)
+        self.0.to_lowercase().contains(&query)
+            || self.1.to_lowercase().contains(&query)
+            || self.2.to_lowercase().contains(&query)
     }
 }
 
-pub(super) const AUTO: Language = Language("Auto", "自动检测", None);
-pub(super) const CHINESE: &str = "Simplified Chinese";
-pub(super) const ENGLISH: &str = "English";
-pub(super) const LANGUAGES: &[Language] = &[
-    Language("English", "English", None),
-    Language("English (US)", "American English", Some("English")),
-    Language("English (UK)", "British English", Some("English")),
-    Language("English (Canada)", "Canadian English", Some("English")),
-    Language("English (Australia)", "Australian English", Some("English")),
-    Language("Simplified Chinese", "简体中文", None),
-    Language("Traditional Chinese", "繁體中文", None),
-    Language("Cantonese", "粤语", Some("Simplified Chinese")),
-    Language("Classical Chinese", "古文", None),
-    Language(
-        "Modern Standard Chinese",
-        "近代白话文",
-        Some("Simplified Chinese"),
+pub(super) const GROUPS: &[(&str, &[Language])] = &[
+    (
+        "东亚",
+        &[
+            Language("Simplified Chinese", "简体中文", "zh"),
+            Language("Traditional Chinese", "繁体中文", "zh-Hant"),
+            Language("Japanese", "日语", "ja"),
+            Language("Korean", "韩语", "ko"),
+        ],
     ),
-    Language(
-        "Contemporary Chinese",
-        "现代白话文",
-        Some("Simplified Chinese"),
+    (
+        "东南亚、南亚",
+        &[
+            Language("Vietnamese", "越南语", "vi"),
+            Language("Thai", "泰语", "th"),
+            Language("Indonesian", "印尼语", "id"),
+            Language("Malay", "马来语", "ms"),
+            Language("Hindi", "印地语", "hi"),
+        ],
     ),
-    Language("Japanese", "日本語", None),
-    Language("Korean", "한국어", None),
-    Language("Informal Korean", "한국어 반말", Some("Korean")),
-    Language("French", "Français", None),
-    Language("German", "Deutsch", None),
-    Language("Spanish", "Español", None),
-    Language("Italian", "Italiano", None),
-    Language("Russian", "Русский", None),
-    Language("Portuguese", "Português", None),
-    Language("Dutch", "Nederlands", None),
-    Language("Polish", "Polski", None),
-    Language("Arabic", "العربية", None),
-    Language("Afrikaans", "Afrikaans", None),
-    Language("Amharic", "አማርኛ", None),
-    Language("Azerbaijani", "Azərbaycan", None),
-    Language("Belarusian", "Беларуская", None),
-    Language("Bulgarian", "Български", None),
-    Language("Bengali", "বাংলা", None),
-    Language("Bosnian", "Bosanski", None),
-    Language("Catalan", "Català", None),
-    Language("Cebuano", "Cebuano", None),
-    Language("Corsican", "Corsu", None),
-    Language("Czech", "Čeština", None),
-    Language("Welsh", "Cymraeg", None),
-    Language("Danish", "Dansk", None),
-    Language("Greek", "Ελληνικά", None),
-    Language("Esperanto", "Esperanto", None),
-    Language("Estonian", "Eesti", None),
-    Language("Basque", "Euskara", None),
-    Language("Persian", "فارسی", None),
-    Language("Finnish", "Suomi", None),
-    Language("Fijian", "Fijian", None),
-    Language("Frisian", "Frysk", None),
-    Language("Irish", "Gaeilge", None),
-    Language("Scottish Gaelic", "Gàidhlig", None),
-    Language("Galician", "Galego", None),
-    Language("Gujarati", "ગુજરાતી", None),
-    Language("Hausa", "Hausa", None),
-    Language("Hawaiian", "Hawaiʻi", None),
-    Language("Hebrew", "עברית", None),
-    Language("Hindi", "हिन्दी", None),
-    Language("Hmong", "Hmong", None),
-    Language("Croatian", "Hrvatski", None),
-    Language("Haitian Creole", "Kreyòl Ayisyen", None),
-    Language("Hungarian", "Magyar", None),
-    Language("Armenian", "Հայերեն", None),
-    Language("Indonesian", "Bahasa Indonesia", None),
-    Language("Igbo", "Igbo", None),
-    Language("Icelandic", "Íslenska", None),
-    Language("Javanese", "Jawa", None),
-    Language("Georgian", "ქართული", None),
-    Language("Kazakh", "Қазақ", None),
-    Language("Mongolian", "Монгол хэл", None),
-    Language("Turkish", "Türkçe", None),
-    Language("Uyghur", "ئۇيغۇر تىلى", None),
-    Language("Ukrainian", "Українська", None),
-    Language("Urdu", "اردو", None),
-    Language("Vietnamese", "Tiếng Việt", None),
-    Language("Swedish", "Svenska", None),
-    Language("Thai", "ไทย", None),
+    (
+        "欧洲",
+        &[
+            Language("English", "英语", "en"),
+            Language("French", "法语", "fr"),
+            Language("German", "德语", "de"),
+            Language("Spanish", "西班牙语", "es"),
+            Language("Portuguese", "葡萄牙语", "pt"),
+            Language("Italian", "意大利语", "it"),
+            Language("Dutch", "荷兰语", "nl"),
+            Language("Swedish", "瑞典语", "sv"),
+            Language("Polish", "波兰语", "pl"),
+            Language("Russian", "俄语", "ru"),
+            Language("Ukrainian", "乌克兰语", "uk"),
+        ],
+    ),
+    (
+        "其他",
+        &[
+            Language("Arabic", "阿拉伯语", "ar"),
+            Language("Turkish", "土耳其语", "tr"),
+        ],
+    ),
 ];
 
+pub(super) const AUTO: Language = Language("Auto", "自动检测", "");
+pub(super) const CHINESE: &str = "Simplified Chinese";
+pub(super) const ENGLISH: &str = "English";
+pub(super) fn languages() -> impl Iterator<Item = Language> {
+    GROUPS.iter().flat_map(|(_, items)| items.iter().copied())
+}
 pub(super) fn language(name: &str) -> Option<Language> {
-    LANGUAGES.iter().copied().find(|l| l.0 == name)
+    languages().find(|l| l.0 == name)
 }
 
 pub(super) fn detect(text: &str) -> Option<&'static str> {
@@ -174,12 +139,7 @@ pub(super) fn automatic_target(
     preferred: &'static str,
     reverse: &'static str,
 ) -> &'static str {
-    let chinese = |s: &str| {
-        matches!(
-            s,
-            "Simplified Chinese" | "Traditional Chinese" | "Classical Chinese"
-        )
-    };
+    let chinese = |s: &str| matches!(s, "Simplified Chinese" | "Traditional Chinese");
     if source.is_some_and(|s| s == preferred || (chinese(s) && chinese(preferred))) {
         reverse
     } else {
