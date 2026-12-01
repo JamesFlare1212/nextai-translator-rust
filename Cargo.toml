@@ -1,6 +1,6 @@
 [package]
 name = "nextai-translator"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 publish = false
 description = "Translation-only NextAI desktop client for Windows"
