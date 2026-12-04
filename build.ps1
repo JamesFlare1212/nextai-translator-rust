@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 $targetDir = Join-Path ([IO.Path]::GetTempPath()) ('nextai-build-' + [guid]::NewGuid())
 Push-Location $PSScriptRoot
 try {
+    ./packaging/prepare-glotlid.ps1
     $exe = cargo build --manifest-path ./Cargo.toml --target-dir $targetDir --locked --release --target $Target --bin nextai-translator --message-format=json-render-diagnostics |
         ForEach-Object { ConvertFrom-Json $_ } |
         Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'nextai-translator' -and $_.executable } |

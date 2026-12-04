@@ -184,10 +184,6 @@ mod tests {
             ..Default::default()
         };
         let server = thread::spawn(move || {
-            #[expect(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the callback error type"
-            )]
             let handshake = accept_hdr(from.accept().unwrap().0, |r: &Request, _: Response| {
                 assert_eq!(r.headers()["authorization"], "Bearer private-test-key");
                 Err(http::Response::builder()
@@ -276,10 +272,6 @@ mod tests {
         };
         let (ack, seen) = mpsc::channel();
         let server = thread::spawn(move || {
-            #[expect(
-                clippy::result_large_err,
-                reason = "tungstenite fixes the callback error type"
-            )]
             let mut ws = accept_hdr(
                 listener.accept().unwrap().0,
                 |r: &Request, response: Response| {

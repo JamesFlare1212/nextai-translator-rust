@@ -1,6 +1,6 @@
 [package]
 name = "nextai-translator"
-version = "0.1.11"
+version = "0.2.0"
 edition = "2024"
 publish = false
 description = "Translation-only NextAI desktop client for Windows"
@@ -8,38 +8,40 @@ license = "AGPL-3.0-only"
 
 [target.'cfg(windows)'.dependencies]
 async-channel = "2"
-rig = { package = "rig-core", version = "0.47.1", default-features = false }
-rig-reqwest = { version = "0.47.1", default-features = false }
-rig-tungstenite = { version = "0.47.1", default-features = false, features = ["native-tls"] }
+rig = { package = "rig-core", version = "0.47.2", default-features = false }
+rig-reqwest = { version = "0.47.2", default-features = false }
+rig-tungstenite = { version = "0.47.2", default-features = false, features = ["native-tls"] }
 async-stream = "0.3"
 utf-8 = "0.7"
 http = "1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-comrak = { version = "0.59", default-features = false }
-gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
+comrak = { version = "1.3", default-features = false }
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+raw-window-handle = "0.6"
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
 self-replace = "1.5.1"
-sha2 = "0.10"
+sha2 = "0.11"
+digest-io = "0.1"
+hex = "0.4"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
-whatlang = "0.16"
-unicode-script = "0.5"
+fasttext = "=0.8.1"
 futures-util = { version = "0.3", features = ["sink"] }
-windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 mockito = "1.7"
-gpui-kit = { version = "=0.11.0", default-features = false, features = ["test-support", "component", "assets"] }
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "test-support", "component", "assets"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
-
-[patch.crates-io]
-gpui-component = { git = "https://github.com/JamesFlare1212/nextai-translator-rust.git", rev = "6fcde9aa48f11737d4a613a7bc3f320f32f98c1a" }
+sha2 = "0.11"
+digest-io = "0.1"
+hex = "0.4"
 
 [profile.dev]
 debug = 0

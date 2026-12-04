@@ -21,6 +21,14 @@ mod tests {
     }
 
     #[test]
+    fn keeps_dictionary_meanings_in_the_right_table_column() {
+        let markdown = r"| 词形 | 词义 |
+| --- | --- |
+| token\\| 标志 |";
+        assert!(html(markdown).contains("<td>token\\</td>\n<td>标志</td>"));
+    }
+
+    #[test]
     fn keeps_literal_markers_and_escapes_raw_html() {
         for (source, expected) in [
             ("`**语言：**英语`", "<code>**语言：**英语</code>"),

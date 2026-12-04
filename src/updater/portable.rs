@@ -1,4 +1,5 @@
 use super::Update;
+use digest_io::IoWrapper;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -15,10 +16,10 @@ pub(super) fn restart(payload: &Path, update: &Update) -> Result<(), String> {
         .share_mode(FILE_SHARE_READ)
         .open(payload)
         .map_err(|e| format!("无法打开更新包：{e}"))?;
-    let mut hash = Sha256::new();
+    let mut hash = IoWrapper(Sha256::new());
     if staged.metadata().map_err(|e| e.to_string())?.len() != update.size
         || io::copy(&mut staged, &mut hash).map_err(|e| e.to_string())? != update.size
-        || format!("{:x}", hash.finalize()) != update.hash
+        || hex::encode(hash.0.finalize()) != update.hash
     {
         return Err("更新包校验失败，未安装".into());
     }
@@ -81,7 +82,7 @@ mod tests {
             let mut update = Update {
                 version: Version::new(1, 0, 0),
                 size: bytes.len() as u64,
-                hash: format!("{:x}", Sha256::digest(&bytes)),
+                hash: hex::encode(Sha256::digest(&bytes)),
                 url: String::new(),
             };
             if case == "checksum" {
@@ -117,9 +118,9 @@ mod tests {
                 &exe
             };
             let digest = |path: &Path| {
-                let mut hash = Sha256::new();
+                let mut hash = IoWrapper(Sha256::new());
                 io::copy(&mut File::open(path).unwrap(), &mut hash).unwrap();
-                hash.finalize()
+                hash.0.finalize()
             };
             assert_eq!(digest(&copy), digest(expected), "{case}");
         }

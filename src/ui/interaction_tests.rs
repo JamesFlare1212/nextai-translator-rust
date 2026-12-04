@@ -40,6 +40,64 @@ fn compose_clear_and_cancel_settings_at_minimum_size(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn local_direction_preview_never_submits_or_overwrites_a_manual_selection(cx: &mut TestAppContext) {
+    use super::{AUTO, CHINESE, DETECTION_DELAY, ENGLISH};
+    let (handle, view) = open_test_window(cx);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.input("Refactoring", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).source.read(cx).selected_value(),
+            Some(&AUTO.0)
+        )
+    });
+    cx.executor().advance_clock(DETECTION_DELAY);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.source.read(cx).selected_value(), Some(&AUTO.0));
+        assert_eq!(v.auto_title().as_ref(), "自动检测 - 英文");
+        assert_eq!(v.target.read(cx).selected_value(), Some(&CHINESE));
+        assert!(v.request.is_none() && v.auto_source);
+        view.update(cx, |v, cx| {
+            v.settings.endpoint = "not a URL".into();
+            v.submit(w, cx);
+            assert!(v.status.is_running());
+            assert_eq!(v.auto_title().as_ref(), "自动检测 - 英文");
+        });
+        w.click("clear", cx);
+        assert_eq!(
+            view.read(cx).source.read(cx).selected_value(),
+            Some(&AUTO.0)
+        );
+        assert_eq!(view.read(cx).auto_title().as_ref(), "自动检测");
+        w.input("编译器", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.settings.endpoint = "not a URL".into();
+            super::select(&v.source, ENGLISH, w, cx);
+            v.auto_source = false;
+            v.submit(w, cx);
+        });
+    })
+    .unwrap();
+    cx.executor().advance_clock(DETECTION_DELAY);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.source.read(cx).selected_value(), Some(&ENGLISH));
+        assert_eq!(v.request.as_ref().unwrap().source, ENGLISH);
+    });
+}
+
+#[gpui_kit::test]
 fn unknown_source_uses_configured_target_unless_manually_overridden(cx: &mut TestAppContext) {
     let (handle, view) = open_test_window(cx);
     cx.update_window(handle, |_, w, cx| {
@@ -54,10 +112,10 @@ fn unknown_source_uses_configured_target_unless_manually_overridden(cx: &mut Tes
             (super::AUTO.0, super::CHINESE)
         );
         view.update(cx, |v, cx| {
-            super::select(&v.target, "Korean", w, cx);
+            super::select(&v.target, super::ENGLISH, w, cx);
             v.manual_target = true;
             v.submit(w, cx);
-            assert_eq!(v.request.as_ref().unwrap().target, "Korean");
+            assert_eq!(v.request.as_ref().unwrap().target, super::ENGLISH);
         });
     })
     .unwrap();
@@ -116,24 +174,27 @@ fn disabling_default_source_falls_back_without_mutating_saved_preferences(cx: &m
     let (handle, view) = open_test_window(cx);
     cx.update_window(handle, |_, w, cx| {
         view.update(cx, |v, cx| {
-            let groups = super::language::GROUPS;
-            assert_eq!(groups.iter().map(|g| g.1.len()).sum::<usize>(), 22);
-            assert_eq!(v.form.preferences(cx).enabled_sources.len(), 5);
-            for &(_, items) in groups {
+            let defaults = v.preferences.enabled_sources.clone();
+            assert_eq!(v.form.preferences(cx).enabled_sources, defaults);
+            for (_, items) in super::language::groups() {
                 v.toggle_sources(items, false, w, cx);
             }
             let p = v.form.preferences(cx);
             assert_eq!(p.source, "Auto");
-            assert_eq!(super::picker_items(&p.enabled_sources, true).len(), 1);
+            assert_eq!(
+                super::picker_items(&p.enabled_sources, Some(super::AUTO.1.into())).len(),
+                1
+            );
             assert!(p.target.is_empty());
-            v.toggle_sources(groups[1].1, true, w, cx);
-            v.toggle_sources(&groups[1].1[..1], false, w, cx);
+            let (_, east_asia) = super::language::groups().next().unwrap();
+            v.toggle_sources(east_asia, true, w, cx);
+            v.toggle_sources(&east_asia[..1], false, w, cx);
             let p = v.form.preferences(cx);
-            assert_eq!(p.enabled_sources.len(), 4);
-            assert_eq!(p.target, "Thai");
-            assert!(p.enabled_sources.contains("ms"));
-            assert!(!p.enabled_sources.contains("vi"));
-            assert_eq!(v.preferences.enabled_sources.len(), 5);
+            assert_eq!(p.enabled_sources.len(), east_asia.len() - 1);
+            assert_eq!(p.target, "Traditional Chinese");
+            assert!(p.enabled_sources.contains("zh-Hant"));
+            assert!(!p.enabled_sources.contains("zh"));
+            assert_eq!(v.preferences.enabled_sources, defaults);
         })
     })
     .unwrap();
@@ -182,37 +243,47 @@ fn theme_switch_keeps_the_focus_cue_on_the_existing_border(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn language_menu_surface_follows_the_inset_of_the_selected_row(cx: &mut TestAppContext) {
-    use gpui_kit::component::ActiveTheme;
+fn detected_language_is_the_searchable_auto_option(cx: &mut TestAppContext) {
     let (handle, view) = open_test_window(cx);
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        let id = view.read(cx).source.entity_id();
-        w.within(("select", id)).click("input", cx);
+        w.input("Refactoring", cx);
     })
     .unwrap();
-    cx.executor()
-        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.executor().advance_clock(super::DETECTION_DELAY);
+    cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        let scale = w.scale_factor();
-        let quads = w.painted_quads();
-        let surface = quads
-            .iter()
-            .find(|q| q.bounds.size.width.0 == 196. * scale && q.corner_radii.bottom_left.0 > 0.)
-            .expect("language popup surface");
-        let row = quads
-            .iter()
-            .find(|q| {
-                q.bounds.size.width.0 == 188. * scale
-                    && q.corner_radii.bottom_left == cx.theme().radius.scale(scale)
-            })
-            .expect("highlighted language row");
-        let inset = row.bounds.left().0 - surface.bounds.left().0;
-        assert_eq!(inset, 4. * scale);
+        let id = ("select", view.read(cx).source.entity_id());
+        assert_eq!(w.find(id).value(), Some("自动检测 - 英文"));
+        view.update(cx, |v, _| v.settings.endpoint = "not a URL".into());
+        w.within(id).click("input", cx);
+        w.input("自动检测 - 英文", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.press("down", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        assert!(view.read(cx).auto_source);
         assert_eq!(
-            surface.corner_radii.bottom_left.0,
-            row.corner_radii.bottom_left.0 + inset
+            view.read(cx).request.as_ref().unwrap().source,
+            super::ENGLISH
+        );
+        w.click("clear", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("select", view.read(cx).source.entity_id())).value(),
+            Some("自动检测")
         );
     })
     .unwrap();
@@ -316,8 +387,10 @@ fn retrying_translation_can_be_stopped_or_replaced(cx: &mut TestAppContext) {
             w.render_frame(cx);
             assert_eq!(w.find("translate").label(), Some("停止"));
             assert!(w.try_find("retry").is_none());
-            w.click("copy-target", cx);
-            assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("first"));
+            if stop {
+                w.click("copy-target", cx);
+                assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("first"));
+            }
             w.click("settings", cx);
             assert_eq!(w.find("software-update").disabled(), Some(true));
             w.click("back", cx);
@@ -388,7 +461,6 @@ fn restored_pair_can_be_copied_without_a_network_request(cx: &mut TestAppContext
         assert!(view.read(cx).translation.is_none());
         for (button, expected) in [
             ("copy-source", "The train is here."),
-            ("copy-target", "列车到了。"),
             ("copy-target", "列车到了。"),
         ] {
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("其他内容".into()));

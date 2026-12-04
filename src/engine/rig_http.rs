@@ -1,5 +1,3 @@
-#![expect(clippy::result_large_err, reason = "Rig fixes the HTTP error type")]
-
 use super::{
     Backend, INCOMPLETE, INVALID_UTF8, MALFORMED, Recovery, Settings, Url,
     errors::{failure, rejected},

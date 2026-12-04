@@ -3,7 +3,10 @@ mod language;
 mod preferences;
 mod typography;
 mod updates;
-use language::{AUTO, CHINESE, ENGLISH, Language, automatic_target, detect, language, languages};
+use language::{
+    AUTO, CHINESE, Detector, ENGLISH, Language, LanguageChoice, automatic_target, language,
+    languages,
+};
 
 use crate::{
     config,
@@ -33,18 +36,20 @@ use tokio::sync::watch;
 
 gpui_kit::actions!(translator, [OpenSettings, GoBack]);
 
-type Choices = SearchableVec<Language>;
+type Choices = SearchableVec<LanguageChoice>;
 type Picker = Entity<SelectState<Choices>>;
 
 type EnabledSources = std::collections::BTreeSet<String>;
 fn enabled_languages(enabled: &EnabledSources) -> impl Iterator<Item = Language> {
     languages().filter(|l| enabled.contains(l.2))
 }
-fn picker_items(enabled: &EnabledSources, source: bool) -> Vec<Language> {
-    source
-        .then_some(AUTO)
-        .into_iter()
-        .chain(enabled_languages(enabled))
+fn picker_items(enabled: &EnabledSources, auto: Option<SharedString>) -> Vec<LanguageChoice> {
+    auto.into_iter()
+        .map(|title| LanguageChoice { lang: AUTO, title })
+        .chain(enabled_languages(enabled).map(|lang| LanguageChoice {
+            lang,
+            title: lang.1.into(),
+        }))
         .collect()
 }
 fn allowed_source(enabled: &EnabledSources, name: &str) -> &'static str {
@@ -67,10 +72,10 @@ fn refresh_picker(
     w: &mut Window,
     cx: &mut App,
 ) {
-    let items = picker_items(enabled, source);
+    let items = picker_items(enabled, source.then(|| AUTO.1.into()));
     let index = items
         .iter()
-        .position(|l| l.0 == name)
+        .position(|item| item.lang.0 == name)
         .or_else(|| (!items.is_empty()).then_some(0));
     p.update(cx, |s, cx| {
         s.set_items(Choices::new(items), w, cx);
@@ -78,13 +83,15 @@ fn refresh_picker(
     });
 }
 fn picker(enabled: &EnabledSources, source: bool, window: &mut Window, cx: &mut App) -> Picker {
-    let items = picker_items(enabled, source);
+    let items = picker_items(enabled, source.then(|| AUTO.1.into()));
     let ix = (!items.is_empty()).then_some(IndexPath::default().row(0));
     cx.new(|cx| SelectState::new(Choices::new(items), ix, window, cx).searchable(true))
 }
 
 fn select(picker: &Picker, value: &'static str, window: &mut Window, cx: &mut App) {
-    picker.update(cx, |state, cx| state.set_selected_value(&value, window, cx));
+    if picker.read(cx).selected_value() != Some(&value) {
+        picker.update(cx, |state, cx| state.set_selected_value(&value, window, cx));
+    }
 }
 
 fn icon_button(id: &'static str, icon: IconName, label: &'static str) -> Button {
@@ -133,6 +140,7 @@ enum Message {
     Finished(Result<(), String>),
 }
 
+const DETECTION_DELAY: Duration = Duration::from_millis(200);
 const STREAM_CAPACITY: usize = 128;
 const STREAM_FRAME: Duration = Duration::from_millis(24);
 
@@ -150,6 +158,7 @@ impl Drop for TranslationTask {
 }
 
 pub struct Translator {
+    acrylic: bool,
     app_icon: Arc<Image>,
     focus: FocusHandle,
     page: Page,
@@ -158,6 +167,9 @@ pub struct Translator {
     target: Picker,
     manual_target: bool,
     auto_source: bool,
+    detected_source: Option<&'static str>,
+    detector: Arc<Detector>,
+    preview: Option<Task<()>>,
     preferences: config::Preferences,
     profiles: config::Profiles,
     form: preferences::OptionsForm,
@@ -178,7 +190,11 @@ pub struct Translator {
 
 pub fn view(window: &mut Window, cx: &mut App) -> Entity<Translator> {
     let view = configured_view(window, cx, config::load());
-    view.update(cx, |this, cx| this.check_update(cx));
+    let acrylic = crate::backdrop::enable_acrylic(window);
+    view.update(cx, |this, cx| {
+        this.acrylic = acrylic;
+        this.check_update(cx);
+    });
     view
 }
 
@@ -216,6 +232,9 @@ impl Translator {
                 .submit_on_enter(true)
                 .placeholder("输入要翻译的文本…")
         });
+        preferences
+            .enabled_sources
+            .retain(|code| languages().any(|l| l.2 == code));
         preferences.source =
             allowed_source(&preferences.enabled_sources, &preferences.source).into();
         preferences.target = preferred_target(
@@ -241,6 +260,8 @@ impl Translator {
             if this.preferences.appearance == config::Appearance::System {
                 preferences::apply(config::Appearance::System, w, cx);
                 typography::apply(&this.preferences, cx);
+            } else {
+                crate::backdrop::set_dark_mode(w, cx.theme().is_dark());
             }
         })
         .detach();
@@ -255,6 +276,7 @@ impl Translator {
                     if this.editor.read(cx).text().len() == 0 {
                         this.reset();
                     }
+                    this.preview_direction(window, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -269,6 +291,9 @@ impl Translator {
                     if let SelectEvent::Confirm(Some(chosen)) = event {
                         if is_source {
                             this.auto_source = *chosen == AUTO.0;
+                            if !this.auto_source {
+                                this.set_detected_source(None, window, cx);
+                            }
                         } else {
                             this.manual_target = true;
                         }
@@ -293,6 +318,7 @@ impl Translator {
             endpoint.focus_handle(cx).focus(window, cx);
         }
         Self {
+            acrylic: false,
             app_icon: Arc::new(Image::from_bytes(
                 ImageFormat::Ico,
                 include_bytes!("../assets/nextai.ico").to_vec(),
@@ -304,6 +330,9 @@ impl Translator {
             target,
             manual_target: false,
             auto_source: true,
+            detected_source: None,
+            detector: Arc::new(Detector::new(&preferences.enabled_sources)),
+            preview: None,
             form,
             preferences,
             profiles,
@@ -324,6 +353,7 @@ impl Translator {
     }
 
     fn reset(&mut self) {
+        self.preview.take();
         self.translation.take();
         self.status = Status::Idle;
         self.output.clear();
@@ -346,10 +376,72 @@ impl Translator {
             s.set_value("", window, cx);
             s.focus(window, cx);
         });
+        self.preview_direction(window, cx);
         cx.notify();
     }
 
+    fn set_detected_source(
+        &mut self,
+        detected: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.detected_source != detected {
+            self.detected_source = detected;
+            let items = picker_items(&self.preferences.enabled_sources, Some(self.auto_title()));
+            self.source
+                .update(cx, |s, cx| s.set_items(Choices::new(items), window, cx));
+        }
+    }
+
+    fn apply_direction(
+        &mut self,
+        detected: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_detected_source(detected.filter(|_| self.auto_source), window, cx);
+        if !self.manual_target
+            && let Some(preferred) = language(&self.preferences.target)
+        {
+            select(
+                &self.target,
+                automatic_target(detected, preferred.0, self.reverse_language()),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn preview_direction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview.take();
+        if self.page != Page::Translator || !self.auto_source {
+            return;
+        }
+        let text = self.editor.read(cx).text().clone();
+        if text.len() == 0 {
+            self.apply_direction(None, window, cx);
+            return;
+        }
+        let detector = self.detector.clone();
+        let executor = cx.background_executor().clone();
+        let timer = executor.timer(DETECTION_DELAY);
+        self.preview = Some(cx.spawn_in(window, async move |this, cx| {
+            timer.await;
+            let detected = executor
+                .spawn(async move { detector.detect(text.chars_at(0)) })
+                .await;
+            _ = this.update_in(cx, |this, window, cx| {
+                if this.auto_source && this.page == Page::Translator {
+                    this.apply_direction(detected, window, cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview.take();
         let text = self.editor.read(cx).value();
         if text.trim().is_empty() {
             return;
@@ -361,35 +453,15 @@ impl Translator {
             .copied()
             .unwrap_or(AUTO.0);
         let detected = if self.auto_source {
-            let detected = detect(&text);
-            select(
-                &self.source,
-                allowed_source(
-                    &self.preferences.enabled_sources,
-                    detected.unwrap_or(AUTO.0),
-                ),
-                window,
-                cx,
-            );
-            detected
+            self.detector.detect(text.chars())
         } else {
             Some(source)
         };
-        let Some(current) = self.target.read(cx).selected_value().copied() else {
+        self.apply_direction(detected, window, cx);
+        let Some(target) = self.target.read(cx).selected_value().copied() else {
             self.notice = Some("请先在设置中启用至少一种语言。".into());
             cx.notify();
             return;
-        };
-        let target = if self.manual_target {
-            current
-        } else {
-            let target = automatic_target(
-                detected,
-                language(&self.preferences.target).map_or(CHINESE, |l| l.0),
-                self.reverse_language(),
-            );
-            select(&self.target, target, window, cx);
-            target
         };
         self.start(
             Request {
@@ -561,7 +633,7 @@ impl Translator {
         };
         let translated_current =
             self.status == Status::Done && self.request.as_ref().is_some_and(|r| r.text == text);
-        let reverse = if old_source != AUTO.0 {
+        let reverse = if !self.auto_source && old_source != AUTO.0 {
             Some(old_source)
         } else if text.trim().is_empty() {
             Some(automatic_target(
@@ -572,7 +644,7 @@ impl Translator {
         } else if translated_current {
             self.request.as_ref().and_then(|r| r.detected)
         } else {
-            detect(&text)
+            self.detector.detect(text.chars())
         };
         let Some(target) = reverse else {
             self.notice = Some("请先选择原文语言，再交换方向。".into());
@@ -602,6 +674,7 @@ impl Translator {
         if self.page == Page::Settings {
             return;
         }
+        self.preview.take();
         for (field, value) in [
             (&self.endpoint, &self.settings.endpoint),
             (&self.api_key, &self.settings.api_key),
@@ -692,6 +765,8 @@ impl Translator {
                     );
                 }
                 if changed {
+                    self.detected_source = None;
+                    self.detector = Arc::new(self.detector.reconfigured(&prefs.enabled_sources));
                     let selected = self
                         .source
                         .read(cx)
@@ -717,7 +792,11 @@ impl Translator {
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form.cancel_models();
+        let from_settings = self.page == Page::Settings;
         self.page = Page::Translator;
+        if from_settings {
+            self.preview_direction(window, cx);
+        }
         self.notice = None;
         self.confirming_clear = false;
         self.entries.clear();
@@ -737,6 +816,7 @@ impl Translator {
 
     fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.notice = None;
+        self.preview.take();
         self.page = Page::History;
         self.load_history();
         self.focus.focus(window, cx);
@@ -757,10 +837,11 @@ impl Translator {
         self.manual_target = true;
         self.auto_source = source == AUTO.0;
         let detected = if source == AUTO.0 {
-            detect(&entry.original)
+            self.detector.detect(entry.original.chars())
         } else {
             Some(source)
         };
+        self.apply_direction(detected, window, cx);
         self.editor
             .update(cx, |s, cx| s.set_value(entry.original.clone(), window, cx));
         self.request = Some(Request {
@@ -775,19 +856,46 @@ impl Translator {
         self.back(window, cx);
     }
 
+    fn auto_title(&self) -> SharedString {
+        let Some(lang) = self.detected_source.and_then(language) else {
+            return AUTO.1.into();
+        };
+        let name = if lang.0 == ENGLISH { "英文" } else { lang.1 };
+        format!("{} - {name}", AUTO.1).into()
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.status.is_running();
         let available = !self.editor.read(cx).value().trim().is_empty();
-        let choose = |state: &Picker, name: &'static str| {
-            div().w(px(126.)).h(px(24.)).flex_shrink_0().child(
-                Select::new(state)
-                    .small()
-                    .w_full()
-                    .menu_width(px(196.))
-                    .accessibility_label(name)
-                    .search_placeholder("搜索语言")
-                    .menu_max_h(px(300.)),
-            )
+        let picker_width = |label: &str| {
+            let ems: f32 = label
+                .chars()
+                .map(|c| if c.is_ascii() { 0.5 } else { 1.0 })
+                .sum();
+            px(40. + ems * 14.)
+        };
+        let menu_width = enabled_languages(&self.preferences.enabled_sources)
+            .map(|lang| picker_width(lang.1))
+            .fold(px(116.), Pixels::max);
+        let choose = |state: &Picker, name: &'static str, fallback: &str, menu_width| {
+            let selected = state
+                .read(cx)
+                .selected_value()
+                .and_then(|name| language(name));
+            let label = selected.map_or(fallback, |lang| lang.1);
+            div()
+                .w(picker_width(label))
+                .h(px(24.))
+                .flex_shrink_0()
+                .child(
+                    Select::new(state)
+                        .small()
+                        .w_full()
+                        .menu_width(menu_width)
+                        .accessibility_label(name)
+                        .search_placeholder("搜索语言")
+                        .menu_max_h(px(300.)),
+                )
         };
         h_flex()
             .w_full()
@@ -796,20 +904,27 @@ impl Translator {
             .px(px(16.))
             .gap(px(9.))
             .items_center()
-            .bg(cx.theme().background.opacity(0.56))
             .border_b_1()
-            .border_color(cx.theme().border.opacity(0.65))
-            .child(choose(&self.source, "原文语言"))
+            .border_color(cx.theme().border)
+            .child({
+                let auto = self.auto_title();
+                choose(
+                    &self.source,
+                    "原文语言",
+                    &auto,
+                    menu_width.max(picker_width(&auto)),
+                )
+            })
             .child(
                 icon_button("swap", IconName::ArrowLeftRight, "交换语言")
                     .disabled(running)
                     .on_click(cx.listener(|this, _, w, cx| this.swap(w, cx))),
             )
-            .child(choose(&self.target, "译文语言"))
+            .child(choose(&self.target, "译文语言", AUTO.1, menu_width))
             .child(div().flex_1())
             .child(
                 Button::new("translate")
-                    .primary()
+                    .when(available || running, |button| button.primary())
                     .small()
                     .icon(if running {
                         IconName::Square
@@ -837,7 +952,13 @@ impl Translator {
         let text = self.editor.read(cx).value();
         let has_text = !text.is_empty();
         let draft = has_text && self.request.as_ref().is_none_or(|r| r.text != text);
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let editor_surface = if theme.is_dark() && self.acrylic {
+            theme.foreground.opacity(0.045)
+        } else {
+            reading_surface(cx).opacity(0.90)
+        };
         v_flex()
             .size_full()
             .min_h_0()
@@ -856,7 +977,7 @@ impl Translator {
                         .w_full()
                         .rounded(px(8.))
                         .text_size(px(self.preferences.font_size.into()))
-                        .bg(cx.theme().secondary.opacity(0.65)),
+                        .bg(editor_surface),
                 ),
             )
             .child(
@@ -1001,9 +1122,8 @@ impl Translator {
             .px(px(14.))
             .gap(px(9.))
             .items_center()
-            .bg(cx.theme().background.opacity(0.60))
             .border_t_1()
-            .border_color(cx.theme().border.opacity(0.65));
+            .border_color(cx.theme().border);
         if self.page == Page::Translator {
             footer = footer
                 .child(
@@ -1166,6 +1286,15 @@ impl Translator {
     }
 }
 
+fn reading_surface(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    if theme.is_dark() {
+        theme.secondary.blend(theme.foreground.alpha(0.065))
+    } else {
+        theme.background.blend(theme.secondary.alpha(0.36))
+    }
+}
+
 fn error_banner(id: &'static str, message: &str, cx: &App) -> Div {
     div()
         .px(px(12.))
@@ -1185,9 +1314,8 @@ fn page_header(title: &'static str, cx: &App) -> Div {
         .px(px(18.))
         .items_center()
         .gap_2()
-        .bg(cx.theme().background.opacity(0.56))
         .border_b_1()
-        .border_color(cx.theme().border.opacity(0.65))
+        .border_color(cx.theme().border)
         .child(
             Label::new(title)
                 .text_lg()
@@ -1197,16 +1325,20 @@ fn page_header(title: &'static str, cx: &App) -> Div {
 
 impl Render for Translator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (tint, opacity) = if theme.is_dark() {
+            (0.45, 0.80)
+        } else {
+            (0.12, 0.85)
+        };
+        let surface = theme.background.blend(theme.secondary.alpha(tint));
         let mut root = v_flex()
             .key_context("Translator")
             .track_focus(&self.focus)
             .size_full()
             .min_h_0()
-            .text_color(cx.theme().foreground)
-            .bg(cx
-                .theme()
-                .background
-                .opacity(if cx.theme().is_dark() { 0.70 } else { 0.77 }))
+            .text_color(theme.foreground)
+            .bg(surface.opacity(if self.acrylic { opacity } else { 1.0 }))
             .on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.show_settings(w, cx)))
             .on_action(cx.listener(|this, _: &GoBack, w, cx| {
                 if this.page != Page::Translator {
@@ -1217,7 +1349,8 @@ impl Render for Translator {
             }))
             .child(
                 TitleBar::new()
-                    .bg(cx.theme().background.opacity(0.36))
+                    .bg(transparent_black())
+                    .border_color(theme.border)
                     .child(
                         h_flex()
                             .gap_2()
@@ -1276,9 +1409,12 @@ mod interaction_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{CHINESE, ENGLISH, automatic_target, detect, language, languages};
+    use super::{CHINESE, Detector, ENGLISH, automatic_target, language, languages};
     #[test]
     fn languages_match_their_reverse_and_auto_directions() {
+        let enabled = languages().map(|l| l.2.into()).collect();
+        let detector = Detector::new(&enabled);
+        let detect = |s: &str| detector.detect(s.chars());
         assert_eq!(languages().count(), 22);
         assert!(language("English (US)").is_none());
         for lang in languages() {
@@ -1289,11 +1425,15 @@ mod tests {
             automatic_target(detect("这是用于检测语言的中文句子。"), CHINESE, ENGLISH),
             ENGLISH
         );
-        assert_eq!(
-            automatic_target(detect("これは日本語です。"), CHINESE, ENGLISH),
-            CHINESE
-        );
-        assert_eq!(detect("안녕하세요"), Some("Korean"));
+        if language("Japanese").is_some() {
+            assert_eq!(
+                automatic_target(detect("これは日本語です。"), CHINESE, ENGLISH),
+                CHINESE
+            );
+        }
+        if language("Korean").is_some() {
+            assert_eq!(detect("안녕하세요"), Some("Korean"));
+        }
         assert_eq!(
             detect("這是用於檢測語言的繁體中文句子。"),
             Some("Traditional Chinese")

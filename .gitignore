@@ -1,5 +1,7 @@
 /target/
 /dist/
+/assets/model_v4.ftz
+/assets/model_v4.ftz.*.tmp
 
 /docs/corners/
 /docs/corners.html

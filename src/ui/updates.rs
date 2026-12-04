@@ -121,7 +121,7 @@ impl Translator {
             .p(px(16.))
             .gap(px(12.))
             .rounded(px(12.))
-            .bg(cx.theme().secondary.opacity(0.55))
+            .bg(super::reading_surface(cx).opacity(0.90))
             .child(
                 h_flex()
                     .items_center()

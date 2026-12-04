@@ -56,10 +56,22 @@ pub(super) fn apply(mode: Appearance, window: &mut Window, cx: &mut App) {
         Appearance::Light => ThemeMode::Light,
         Appearance::Dark => ThemeMode::Dark,
     };
+    crate::backdrop::set_dark_mode(window, theme.is_dark());
     Theme::change(theme, Some(window), cx);
     Theme::update(cx, |theme| {
         theme.focus_ring = false;
+        let dark = theme.is_dark();
+        theme.muted_foreground = theme.muted_foreground.blend(theme.foreground.alpha(0.18));
+        theme.border = theme
+            .border
+            .blend(theme.foreground.alpha(if dark { 0.13 } else { 0.05 }));
+        theme.input = theme
+            .input
+            .blend(theme.foreground.alpha(if dark { 0.14 } else { 0.09 }));
         theme.ring = theme.input.blend(theme.foreground.alpha(0.16));
+        if dark {
+            theme.popover = theme.background.blend(theme.secondary.alpha(0.62));
+        }
     });
 }
 
@@ -400,7 +412,7 @@ impl Translator {
         let mut panel = v_flex()
             .gap(px(10.))
             .child(Label::new("源语言列表").font_weight(FontWeight::SEMIBOLD));
-        for &(group, items) in language::GROUPS {
+        for (group, items) in language::groups() {
             let n = items
                 .iter()
                 .filter(|l| self.form.enabled_sources.contains(l.2))
@@ -415,7 +427,7 @@ impl Translator {
                 );
             let mut row = h_flex().flex_wrap().pl(px(20.)).gap_y(px(6.));
             for item in items {
-                let Language(_, label, code) = *item;
+                let Language(_, label, code, _) = *item;
                 row = row.child(
                     div().w(px(154.)).child(
                         Checkbox::new(code)
@@ -446,7 +458,7 @@ impl Translator {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for &Language(_, _, code) in items {
+        for &Language(_, _, code, _) in items {
             if on {
                 self.form.enabled_sources.insert(code.into());
             } else {

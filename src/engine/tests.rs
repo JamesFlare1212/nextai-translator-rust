@@ -293,10 +293,6 @@ fn ws_events(
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        #[expect(
-            clippy::result_large_err,
-            reason = "tungstenite fixes the callback error type"
-        )]
         let mut ws = accept_hdr(stream, |r: &Request, response: Response| {
             assert_eq!(r.method(), "GET");
             assert_eq!(r.uri().to_string(), "/v1/responses");
@@ -883,7 +879,7 @@ fn never_follows_a_redirect_with_credentials_or_user_text() {
 #[test]
 fn defaults_and_route_normalization_keep_each_api_family_together() {
     let mut settings = Settings::default();
-    assert_eq!(settings.endpoint, "https://new-api.jamesflare.com");
+    assert_eq!(settings.endpoint, "https://api.openai.com");
     assert_eq!(settings.model, "gpt-6-luna");
     assert_eq!(settings.api_mode, ApiMode::ChatCompletions);
     assert!(!settings.reasoning);

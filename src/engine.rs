@@ -47,7 +47,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             provider: Backend::Custom,
-            endpoint: "https://new-api.jamesflare.com".into(),
+            endpoint: "https://api.openai.com".into(),
             model: "gpt-6-luna".into(),
             api_key: String::new(),
             api_mode: ApiMode::default(),

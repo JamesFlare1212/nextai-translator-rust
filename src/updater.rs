@@ -165,7 +165,7 @@ async fn download_with(client: reqwest::Client, u: &Update) -> Result<TempDir, S
         file.write_all(&chunk)
             .map_err(|_| "写入失败，请检查磁盘空间")?;
     }
-    if count != u.size || format!("{:x}", hash.finalize()) != u.hash {
+    if count != u.size || hex::encode(hash.finalize()) != u.hash {
         return Err("下载校验失败，未安装".into());
     }
     file.sync_all().map_err(|_| "写入失败")?;
@@ -227,7 +227,7 @@ mod tests {
                 version: Version::new(1, 0, 0),
                 size,
                 url: format!("{}/update.exe", server.url()),
-                hash: format!("{digest:x}"),
+                hash: hex::encode(digest),
             };
             let result = run(download_with(
                 reqwest::Client::builder().no_proxy().build().unwrap(),

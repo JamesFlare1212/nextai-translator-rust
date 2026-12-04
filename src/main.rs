@@ -3,6 +3,7 @@
 #[cfg(not(windows))]
 compile_error!("NextAI Translator is a Windows desktop application.");
 
+mod backdrop;
 mod config;
 mod engine;
 mod history;
@@ -31,7 +32,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(min_size),
-                    window_background: WindowBackgroundAppearance::Blurred,
+                    window_background: backdrop::GPUI_COMPOSITED_BACKGROUND,
                     titlebar: Some(TitlebarOptions {
                         title: Some("NextAI Translator".into()),
                         ..TitleBar::title_bar_options()

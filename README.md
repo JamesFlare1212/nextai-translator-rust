@@ -1,6 +1,6 @@
 # NextAI Translator · Windows
 
-用 Rust 和 [GPUI Kit](https://github.com/longbridge/gpui-kit) 重写的 [NextAI Translator](https://github.com/nextai-translator/nextai-translator) 桌面翻译器。无需 WebView 或浏览器，不内置模型或 API 密钥，也不含浏览器插件、OCR、TTS 或划词监听。
+用 Rust 和 [GPUI Kit](https://github.com/longbridge/gpui-kit) 重写的 [NextAI Translator](https://github.com/nextai-translator/nextai-translator) 桌面翻译器。无需 WebView 或浏览器，不内置翻译大模型或 API 密钥，也不含浏览器插件、OCR、TTS 或划词监听。
 
 ![Windows 实机翻译窗口](docs/translator-dark.png)
 
@@ -12,14 +12,14 @@
 
 ## 开始翻译
 
-1. 按 `Ctrl+,` 打开设置，填写 API 密钥，选择协议和模型并保存。默认服务为 `https://new-api.jamesflare.com`，默认模型为 `gpt-6-luna`。
-2. 输入原文，按 **Enter** 翻译，**Shift+Enter** 换行。默认自动检测原文语言并译成设定的目标语言；原文与目标语言相同时反向翻译。手动选择语言优先。
+1. 按 `Ctrl+,` 打开设置，填写 API 密钥，选择协议和模型并保存。自定义渠道的默认服务为 `https://api.openai.com`，默认模型为 `gpt-6-luna`。
+2. 输入原文，按 **Enter** 翻译，**Shift+Enter** 换行。输入停顿后在本地预览语言方向，提交时重新确认（检测最多取前 4,096 个字符）。默认译成设定的目标语言；原文与目标语言相同时反向翻译。手动选择语言优先。
 3. 译文流式显示，可停止、重试或交换方向。单词释义用 [Comrak](https://github.com/kivikakk/comrak) 排版 Markdown，整段复制保留模型返回的文本。拖动分隔线可调整编辑区，右下角可恢复或清空历史。
 
 ### 语言与模型设置
 
-- **语言：**在「源语言列表」中按地区或逐项勾选 22 种语言，默认启用简体中文、繁体中文、日语、韩语和英语。保存后，源语言和目标语言菜单都只列出已启用的语言，源语言另有「自动检测」。全部关闭时，需先启用至少一种语言才能翻译。
-- **模型：**各提供商分别保存配置。可以刷新模型列表，也可以输入自定义模型名。应用按 Rig 返回的模型类型和[模型目录](https://docs.rs/rig-core/0.47.1/rig_core/catalog/)过滤已知的向量、图像生成等非翻译模型，也会过滤目录尚未收录的 `gpt-image-*` 图像生成型号；能力未知的模型仍可选。
+- **语言：**在「源语言列表」中按地区或逐项勾选 22 种语言，默认启用简体中文、繁体中文、日语、韩语和英语。保存后，源语言和目标语言菜单都只列出已启用的语言，源语言另有「自动检测」。[GlotLID v4](https://huggingface.co/cis-lmu/glotlid) 完整量化版离线识别，只比较已启用语言的得分；简繁共享中文标签，再用汉字变体表区分。安装版和便携版都内含权重，无需运行时下载。识别后，选择框和菜单中的自动检测选项都显示识别结果（如「自动检测 - 英文」），仍会随输入重新检测。无法判定时只显示「自动检测」，候选外的文本仍有可能误识别。全部关闭时，需先启用至少一种语言才能翻译。
+- **模型：**各提供商分别保存配置。可以刷新模型列表，也可以输入自定义模型名。应用按 Rig 返回的模型类型和[模型目录](https://docs.rs/rig-core/0.47.2/rig_core/catalog/)过滤已知的向量、图像生成等非翻译模型，也会过滤目录尚未收录的 `gpt-image-*` 图像生成型号；能力未知的模型仍可选。
 - **OpenRouter：**选择 [OpenRouter](https://openrouter.ai/docs/quickstart) 预设，填写对应密钥。预设使用 Chat Completions（SSE）和 `openai/gpt-6-luna`，也可填写其他 `提供商/模型` 标识。
 - **思考模型：**强度选择器保留在固定位置；开启思考后，可选 Rig 确认当前模型和协议支持的强度；按 token 预算控制的档位会显示预算。未手动选择时，直接选中模型注明的强度；没有注明或该协议不支持时，选中第一个可用档位。没有可用档位则交给服务端决定。思考过程不显示为译文。
 
@@ -28,7 +28,7 @@
 翻译和模型列表使用 [Rig](https://rig.rs/docs/integrations/model_providers)。OpenAI 及兼容服务可选 Chat Completions（SSE）、Responses（SSE）或 Responses（WebSocket），不会自动切换协议。Ollama 使用[原生 API](https://rig.rs/docs/integrations/model_providers/local_models)（`/api/tags` 和 `/api/chat`）；Gemini 使用 `streamGenerateContent`。自定义 OpenAI 兼容配置沿用原协议。
 
 - 草稿不会发送。提交翻译、重试或交换方向时才会发送原文。连接失败、可重试的网关错误和传输中断共用一次同协议自动重试机会，可能再次计费；协议错误不自动重试。
-- 远程服务要求 HTTPS，仅本机回环地址允许 HTTP。[HTTP 传输](https://docs.rs/rig-reqwest/0.47.1/rig_reqwest/struct.ReqwestClient.html)禁用重定向，避免把原文或密钥转发到其他地址。
+- 远程服务要求 HTTPS，仅本机回环地址允许 HTTP。[HTTP 传输](https://docs.rs/rig-reqwest/0.47.2/rig_reqwest/struct.ReqwestClient.html)禁用重定向，避免把原文或密钥转发到其他地址。
 - 设置和最近 100 条成功翻译保存在 `%APPDATA%\NextAI Translator Rust\`；密钥和历史正文由当前 Windows 用户的 DPAPI 保护。
 
 ## 本地开发与打包
@@ -37,13 +37,19 @@
 
 ### 日常开发：复用编译缓存
 
-**只想看代码改动的效果，直接运行应用，不用执行 `build.ps1`：**
+**首次从源码构建，先运行 `./packaging/prepare-glotlid.ps1`。** 它从固定的官方版本下载 `model_v4.ftz`（约 101 MB）到 `assets/` 并校验 SHA-256；已有正确文件时不会联网。Cargo 构建会再次校验，不会静默下载或替换模型。
+
+**日常开发直接运行应用，不用执行 `build.ps1`：**
 
 ```powershell
 cargo run --locked --release --target x86_64-pc-windows-msvc
 ```
 
 首次运行需要编译依赖。之后使用相同工具链、目标和构建配置时，Cargo 会复用 `target/` 中仍有效的编译产物，并按需重编译改动；未提交的源码修改也会生效。只编译不启动时，把 `run` 换成 `build`。如需离线编译，先联网运行 `cargo fetch --locked`，再给构建命令加 `--offline`。
+
+### 本地识别权重
+
+使用 `model_v4.ftz`，不是 `small` 版。21 个基础标签对应 22 个菜单项。权重在首次识别含文字的输入时解析；切换候选复用已加载的模型，不会随每次击键重新分配。减少候选只减少打分开销，不会按比例减少模型内存；全部关闭后释放已解析的模型（进行中的识别结束后生效）。
 
 ### 生成安装版和便携版
 
@@ -77,4 +83,6 @@ cargo test --locked --release --target x86_64-pc-windows-msvc new_api_gpt_6_luna
 
 界面、操作、简繁体识别字符表和图标参照上游 [`3621e59`](https://github.com/nextai-translator/nextai-translator/tree/3621e591681de518718cc5bc9a1acf18ecd74b16)。本项目是独立定制版本，采用 [AGPL-3.0](LICENSE)。
 
-项目固定使用[修补版 `gpui-component 0.11.0`](https://github.com/JamesFlare1212/nextai-translator-rust/tree/6fcde9aa48f11737d4a613a7bc3f320f32f98c1a/vendor/gpui-component)（[Apache-2.0 许可证](docs/gpui-component-LICENSE.txt)），使下拉菜单与列表项的圆角同心，并允许复制按钮在显示成功勾号时继续复制。
+本地语言识别使用 [GlotLID v4 量化权重](https://huggingface.co/cis-lmu/glotlid/tree/e9592e0a9bc3b6f2a946de94faaa188d1dd6f522)（[Apache-2.0 及附加声明](docs/glotlid-LICENSE.txt)）与 [fasttext 0.8.1](https://docs.rs/fasttext/0.8.1/)（[许可](docs/fasttext-LICENSE.txt)）。
+
+项目使用 GPUI Kit 的 `gpui-pre` 后端，UI 组件由 Cargo 从 crates.io 获取。
