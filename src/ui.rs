@@ -24,6 +24,7 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         label::Label,
         resizable::{resizable_panel, v_resizable},
+        scroll::ScrollableElement,
         select::{SearchableVec, Select, SelectEvent, SelectState},
         spinner::Spinner,
         v_flex,
@@ -35,6 +36,8 @@ use std::{cell::OnceCell, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 gpui_kit::actions!(translator, [OpenSettings, GoBack]);
+
+const SOURCE_ACTIONS_BOTTOM_GAP: f32 = 6.;
 
 type Choices = SearchableVec<LanguageChoice>;
 type Picker = Entity<SelectState<Choices>>;
@@ -964,8 +967,8 @@ impl Translator {
             .min_h_0()
             .px(px(18.))
             .pt(px(34.))
-            .pb(px(18.))
-            .gap(px(4.))
+            .pb(px(SOURCE_ACTIONS_BOTTOM_GAP))
+            .gap(px(2.))
             .child(
                 div().flex_1().min_h_0().overflow_hidden().child(
                     Textarea::new(&self.editor)
@@ -1012,7 +1015,7 @@ impl Translator {
 
     fn render_result(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (label, icon) = match self.status {
-            Status::Idle => ("", None),
+            Status::Idle => ("等待译文", None),
             Status::Retrying => ("正在自动重试", None),
             Status::Running => ("正在翻译", None),
             Status::Done => ("已翻译", Some(IconName::Check)),
@@ -1023,11 +1026,7 @@ impl Translator {
         let border = cx.theme().border.opacity(0.6);
         let running = self.status.is_running();
         let is_error = matches!(self.status, Status::Error(_));
-        let mut result = v_flex().size_full().min_h_0();
-        if self.status == Status::Idle {
-            return result;
-        }
-        result = result.child(
+        let result = v_flex().size_full().min_h_0().child(
             h_flex()
                 .w_full()
                 .items_center()
@@ -1054,6 +1053,9 @@ impl Translator {
                 )
                 .child(div().flex_1().h(px(1.)).bg(border)),
         );
+        if self.status == Status::Idle {
+            return result;
+        }
         let mut body = v_flex().w_full().gap(px(8.)).px(px(18.)).py(px(12.));
         if !self.output.is_empty() {
             let dictionary = self
@@ -1106,10 +1108,10 @@ impl Translator {
         );
         result.child(
             div()
-                .id("result-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id("result-scroll")
                 .child(body),
         )
     }
@@ -1277,10 +1279,10 @@ impl Translator {
         }
         v_flex().flex_1().min_h_0().child(header).child(
             div()
-                .id("history-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id("history-scroll")
                 .child(list),
         )
     }
@@ -1362,22 +1364,20 @@ impl Render for Translator {
             Page::Translator => root.child(self.render_header(cx)).child(
                 div().flex_1().min_h_0().w_full().child(
                     v_resizable("translation-split")
-                        .when(self.status != Status::Idle, |group| {
-                            group.with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
-                                Some(
-                                    div()
-                                        .w_full()
-                                        .h(px(1.))
-                                        .when(handle.is_active(), |line| {
-                                            line.bg(cx.theme().muted_foreground)
-                                        })
-                                        .into_any_element(),
-                                )
-                            }))
-                        })
+                        .with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
+                            Some(
+                                div()
+                                    .w_full()
+                                    .h(px(1.))
+                                    .when(handle.is_active(), |line| {
+                                        line.bg(cx.theme().muted_foreground)
+                                    })
+                                    .into_any_element(),
+                            )
+                        }))
                         .child(
                             resizable_panel()
-                                .size(px(291.))
+                                .size(px(271. + SOURCE_ACTIONS_BOTTOM_GAP))
                                 .size_range(px(118.)..Pixels::MAX)
                                 .fixed()
                                 .child(self.render_editor(cx)),

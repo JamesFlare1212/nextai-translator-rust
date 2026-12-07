@@ -7,7 +7,9 @@ use crate::{
     engine::ApiMode,
     provider::{Backend, CUSTOM, PROVIDERS},
 };
-use gpui_kit::component::{FocusableExt, Theme, ThemeMode, select::SelectItem, switch::Switch};
+use gpui_kit::component::{
+    FocusableExt, Theme, ThemeMode, scroll::ScrollbarMode, select::SelectItem, switch::Switch,
+};
 use rig::{catalog::ReasoningChoice, completion::Reasoning};
 
 type Menu = Entity<SelectState<Vec<&'static str>>>;
@@ -59,6 +61,7 @@ pub(super) fn apply(mode: Appearance, window: &mut Window, cx: &mut App) {
     crate::backdrop::set_dark_mode(window, theme.is_dark());
     Theme::change(theme, Some(window), cx);
     Theme::update(cx, |theme| {
+        theme.scrollbar_mode = ScrollbarMode::Scrolling;
         theme.focus_ring = false;
         let dark = theme.is_dark();
         theme.muted_foreground = theme.muted_foreground.blend(theme.foreground.alpha(0.18));
@@ -490,10 +493,10 @@ impl Translator {
             .child(page_header("NextAI Translator · 设置", cx))
             .child(
                 div()
-                    .id("settings-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
+                    .id("settings-scroll")
                     .child(
                         v_flex()
                             .p(px(24.))
