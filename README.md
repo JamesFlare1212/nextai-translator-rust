@@ -8,7 +8,7 @@
 
 从 [GitHub Releases](https://github.com/JamesFlare1212/nextai-translator-rust/releases/latest) 下载 Windows x64 版本。安装版选 `*-setup.exe`；便携版选 `*-portable.exe`，放在有写权限的目录中运行。
 
-应用会后台检查稳定版更新，也可在设置中手动检查。更新包通过大小和 SHA-256 校验后，保存设置和草稿，再选择「重启并更新」。便携版使用 `self-replace` 替换原 EXE，无需 PowerShell；安装版调用 Inno Setup。旧版若没有更新器，需手动升级。更新校验不等同于 Authenticode 签名，Windows 仍可能显示 SmartScreen 提示。
+从 v0.2.2 起，应用从 GitHub Releases 的 `latest.json` 检查稳定版更新，不使用匿名 GitHub REST API。可在设置中手动检查；旧版本若遇到 403，可从上方链接手动升级一次。更新包通过大小和 SHA-256 校验后，保存设置和草稿，再选择「重启并更新」。便携版使用 `self-replace` 替换原 EXE，无需 PowerShell；安装版调用 Inno Setup。旧版若没有更新器，需手动升级。更新校验不等同于 Authenticode 签名，Windows 仍可能显示 SmartScreen 提示。
 
 ## 开始翻译
 

@@ -89,6 +89,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force release-assets | Out-Null
           Copy-Item "dist/nextai-translator-$v-windows-x64-setup.exe", "dist/nextai-translator-$v-windows-x64-portable.exe" release-assets
+          ./packaging/update-manifest.ps1 -Version $v -Directory release-assets
           $dir = Join-Path $env:RUNNER_TEMP 'NextAI setup test'
           $setup = Get-Item "release-assets/*-setup.exe"
           $p = Start-Process $setup.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`"" -Wait -PassThru
@@ -98,7 +99,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release-assets
-          path: release-assets/*.exe
+          path: release-assets/
           if-no-files-found: error
 
   publish:
@@ -121,5 +122,5 @@ jobs:
           if gh api "repos/$GITHUB_REPOSITORY/contents/docs/releases/$RELEASE_TAG.md?ref=$RELEASE_TAG" -H "Accept: application/vnd.github.raw+json" > release-notes.md; then
             notes=(--notes-file release-notes.md)
           fi
-          gh release create "$RELEASE_TAG" release-assets/*.exe --repo "$GITHUB_REPOSITORY" --verify-tag "${notes[@]}" --title "$RELEASE_TAG" --draft
+          gh release create "$RELEASE_TAG" release-assets/*.exe release-assets/latest.json --repo "$GITHUB_REPOSITORY" --verify-tag "${notes[@]}" --title "$RELEASE_TAG" --draft
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false

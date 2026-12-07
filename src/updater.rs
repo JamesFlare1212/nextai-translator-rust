@@ -120,13 +120,13 @@ fn client(seconds: u64) -> Result<reqwest::Client, String> {
 pub async fn check(kind: Kind) -> Result<Option<Update>, String> {
     let res = client(15)?
         .get(format!(
-            "https://api.github.com/repos/{REPO}/releases/latest"
+            "https://github.com/{REPO}/releases/latest/download/latest.json"
         ))
         .send()
         .await
         .map_err(|_| "无法连接 GitHub，请检查网络")?;
     if res.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
+        return Err("稳定版缺少更新清单，请稍后重试".into());
     }
     let r = res
         .error_for_status()
