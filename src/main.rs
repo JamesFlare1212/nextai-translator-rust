@@ -28,7 +28,7 @@ fn main() {
             .detach();
             let min_size = size(px(540.), px(600.));
             let bounds = Bounds::centered(None, size(min_size.width, px(700.)), cx);
-            cx.open_window(
+            let window = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(min_size),
@@ -43,8 +43,11 @@ fn main() {
                     let view = ui::view(window, cx);
                     cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
                 },
-            )
-            .expect("Could not open the translation window");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                window.await.expect("Could not open the translation window");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }

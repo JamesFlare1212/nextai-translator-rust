@@ -38,7 +38,7 @@ fn open_settings_window(
     gpui_kit::AnyWindowHandle,
     gpui_kit::Entity<crate::ui::Translator>,
 ) {
-    cx.update(|cx| {
+    let window = cx.update(|cx| {
         gpui_kit::init(cx);
         gpui_kit::open_window(
             WindowOptions {
@@ -49,10 +49,12 @@ fn open_settings_window(
                 ..Default::default()
             },
             cx,
-            |window, cx| configured_view(window, cx, Ok((saved, Preferences::default(), profiles))),
+            move |window, cx| {
+                configured_view(window, cx, Ok((saved, Preferences::default(), profiles)))
+            },
         )
-        .unwrap()
-    })
+    });
+    cx.foreground_executor().block_test(window).unwrap()
 }
 
 #[gpui_kit::test]

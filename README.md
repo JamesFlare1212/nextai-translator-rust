@@ -33,7 +33,7 @@
 
 ## 本地开发与打包
 
-在 Windows x64 上安装稳定版 Rust（MSVC）、Visual Studio C++ Build Tools 的「使用 C++ 的桌面开发」和 Windows SDK（含 `fxc.exe`）。在仓库根目录打开 PowerShell。
+在 Windows x64 上安装 Rust 1.100 或更新的稳定版（MSVC）、Visual Studio C++ Build Tools 的「使用 C++ 的桌面开发」和 Windows SDK（含 `fxc.exe`）。在仓库根目录打开 PowerShell。
 
 ### 日常开发：复用编译缓存
 
@@ -85,4 +85,4 @@ cargo test --locked --release --target x86_64-pc-windows-msvc new_api_gpt_6_luna
 
 本地语言识别使用 [GlotLID v4 量化权重](https://huggingface.co/cis-lmu/glotlid/tree/e9592e0a9bc3b6f2a946de94faaa188d1dd6f522)（[Apache-2.0 及附加声明](docs/glotlid-LICENSE.txt)）与 [fasttext 0.8.1](https://docs.rs/fasttext/0.8.1/)（[许可](docs/fasttext-LICENSE.txt)）。
 
-项目使用 GPUI Kit 的 `gpui-pre` 后端，UI 组件由 Cargo 从 crates.io 获取。
+项目通过 GPUI Kit 的 `gpui-pre` 特性使用官方 `gpui`，UI 组件由 Cargo 从 crates.io 获取。

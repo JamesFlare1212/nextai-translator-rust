@@ -85,6 +85,7 @@ fn local_direction_preview_never_submits_or_overwrites_a_manual_selection(cx: &m
             super::select(&v.source, ENGLISH, w, cx);
             v.auto_source = false;
             v.submit(w, cx);
+            v.stop(cx);
         });
     })
     .unwrap();
@@ -116,6 +117,7 @@ fn unknown_source_uses_configured_target_unless_manually_overridden(cx: &mut Tes
             v.manual_target = true;
             v.submit(w, cx);
             assert_eq!(v.request.as_ref().unwrap().target, super::ENGLISH);
+            v.stop(cx);
         });
     })
     .unwrap();
@@ -206,7 +208,7 @@ fn open_test_window(
     gpui_kit::AnyWindowHandle,
     gpui_kit::Entity<super::Translator>,
 ) {
-    cx.update(|cx| {
+    let window = cx.update(|cx| {
         gpui_kit::init(cx);
         gpui_kit::open_window(
             WindowOptions {
@@ -219,8 +221,8 @@ fn open_test_window(
             cx,
             |window, cx| configured_view(window, cx, Ok(Default::default())),
         )
-        .unwrap()
-    })
+    });
+    cx.foreground_executor().block_test(window).unwrap()
 }
 
 #[gpui_kit::test]
