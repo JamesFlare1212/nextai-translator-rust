@@ -9,6 +9,7 @@ mod engine;
 mod history;
 #[cfg(test)]
 mod live_tests;
+mod native_window;
 mod provider;
 mod ui;
 mod updater;
@@ -40,6 +41,7 @@ fn main() {
                     ..TitleBar::window_options()
                 },
                 |window, cx| {
+                    native_window::install_restore_fix(window);
                     let view = ui::view(window, cx);
                     cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
                 },

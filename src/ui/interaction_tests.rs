@@ -274,7 +274,8 @@ fn detected_language_is_the_searchable_auto_option(cx: &mut TestAppContext) {
         w.press("enter", cx);
     })
     .unwrap();
-    cx.run_until_parked();
+    // Selection is committed by the window update. Check it and clear the request
+    // before polling the inbox, which the real translation thread can wake.
     cx.update_window(handle, |_, w, cx| {
         assert!(view.read(cx).auto_source);
         assert_eq!(

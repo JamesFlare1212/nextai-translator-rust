@@ -1,6 +1,6 @@
 [package]
 name = "nextai-translator"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 publish = false
 description = "Translation-only NextAI desktop client for Windows"
@@ -30,7 +30,15 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 fasttext = "=0.8.1"
 futures-util = { version = "0.3", features = ["sink"] }
-windows-sys = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(windows)'.dev-dependencies]
 tokio-tungstenite = "0.30"

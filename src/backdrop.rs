@@ -1,5 +1,5 @@
+use crate::native_window::hwnd;
 use gpui_kit::{Window, WindowBackgroundAppearance};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::HWND,
     Graphics::Dwm::{
@@ -10,13 +10,6 @@ use windows_sys::Win32::{
 
 pub const GPUI_COMPOSITED_BACKGROUND: WindowBackgroundAppearance =
     WindowBackgroundAppearance::MicaBackdrop;
-
-fn hwnd(window: &Window) -> Option<HWND> {
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
-        _ => None,
-    }
-}
 
 fn set_attribute(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: i32) -> bool {
     unsafe {
