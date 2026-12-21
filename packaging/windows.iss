@@ -22,6 +22,8 @@ Source: "nextai-setup.marker"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\glotlid-LICENSE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\docs\fasttext-LICENSE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\docs\gpui-component-LICENSE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\docs\ui-NOTICES.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 [Icons]
 Name: "{group}\NextAI Translator"; Filename: "{app}\nextai-translator.exe"
 [Run]

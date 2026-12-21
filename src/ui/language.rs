@@ -1,6 +1,6 @@
 use super::EnabledSources;
 use fasttext::FastText;
-use gpui_kit::{SharedString, component::select::SelectItem};
+
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, LazyLock, OnceLock},
@@ -13,28 +13,6 @@ pub(super) struct Language(
     pub(super) &'static str,
     pub(super) &'static str,
 );
-
-#[derive(Clone)]
-pub(super) struct LanguageChoice {
-    pub(super) lang: Language,
-    pub(super) title: SharedString,
-}
-
-impl SelectItem for LanguageChoice {
-    type Value = &'static str;
-    fn title(&self) -> SharedString {
-        self.title.clone()
-    }
-    fn value(&self) -> &Self::Value {
-        &self.lang.0
-    }
-    fn matches(&self, query: &str) -> bool {
-        let query = query.to_lowercase();
-        self.lang.0.to_lowercase().contains(&query)
-            || self.title.to_lowercase().contains(&query)
-            || self.lang.2.to_lowercase().contains(&query)
-    }
-}
 
 const CATALOG: &[(&str, &[Language])] = &[
     (

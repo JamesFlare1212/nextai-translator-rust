@@ -3,7 +3,7 @@ mod portable;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{future::Future, io::Write, time::Duration};
+use std::{io::Write, time::Duration};
 use tempfile::TempDir;
 
 const REPO: &str = "JamesFlare1212/nextai-translator-rust";
@@ -102,7 +102,8 @@ fn select(r: Release, kind: Kind, current: &Version) -> Result<Option<Update>, S
         hash: hash.to_ascii_lowercase(),
     }))
 }
-pub fn run<T>(job: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+#[cfg(test)]
+fn run<T>(job: impl Future<Output = Result<T, String>>) -> Result<T, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

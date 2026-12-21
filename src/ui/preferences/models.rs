@@ -1,175 +1,10 @@
 use super::*;
-use gpui_kit::component::{
-    combobox::{Combobox, ComboboxState},
-    select::{SelectDelegate, SelectItem},
-};
 
 #[cfg(test)]
 #[path = "model_tests.rs"]
 mod tests;
 
-#[derive(Clone)]
-struct Choice {
-    id: String,
-    custom: bool,
-}
-
-impl SelectItem for Choice {
-    type Value = String;
-    fn title(&self) -> SharedString {
-        self.id.clone().into()
-    }
-    fn value(&self) -> &String {
-        &self.id
-    }
-    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        if self.custom {
-            format!("使用「{}」", self.id)
-        } else {
-            self.id.clone()
-        }
-    }
-}
-
-struct Choices {
-    ids: Vec<String>,
-    rows: Vec<Choice>,
-}
-
-impl Choices {
-    fn new(mut ids: Vec<String>, selected: &str, query: &str) -> Self {
-        if !selected.is_empty() && !ids.iter().any(|s| s == selected) {
-            ids.insert(0, selected.into());
-        }
-        let mut result = Self {
-            ids,
-            rows: Vec::new(),
-        };
-        result.filter(query);
-        result
-    }
-
-    fn filter(&mut self, query: &str) {
-        let query = query.trim();
-        let needle = query.to_lowercase();
-        self.rows = self
-            .ids
-            .iter()
-            .filter(|id| id.to_lowercase().contains(&needle))
-            .map(|id| Choice {
-                id: id.clone(),
-                custom: false,
-            })
-            .collect();
-        if !query.is_empty() && !self.rows.iter().any(|r| r.id == query) {
-            self.rows.push(Choice {
-                id: query.into(),
-                custom: true,
-            });
-        }
-    }
-}
-
-impl SelectDelegate for Choices {
-    type Item = Choice;
-    fn items_count(&self, _: usize) -> usize {
-        self.rows.len()
-    }
-    fn item(&self, ix: IndexPath) -> Option<&Choice> {
-        self.rows.get(ix.row)
-    }
-    fn position<V>(&self, value: &V) -> Option<IndexPath>
-    where
-        Choice: SelectItem<Value = V>,
-        V: PartialEq,
-    {
-        self.rows
-            .iter()
-            .position(|r| r.value() == value)
-            .map(IndexPath::new)
-    }
-    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
-        self.filter(query);
-        Task::ready(())
-    }
-    fn on_confirm(&mut self, selection: &[(IndexPath, Choice)]) {
-        if let Some((_, row)) = selection.first()
-            && row.custom
-            && !self.ids.contains(&row.id)
-        {
-            self.ids.insert(0, row.id.clone());
-        }
-    }
-}
-
-pub(super) struct ModelPicker {
-    menu: Entity<ComboboxState<Choices>>,
-}
-
-impl ModelPicker {
-    pub(super) fn new(id: &str, window: &mut Window, cx: &mut Context<Translator>) -> Self {
-        let items = Choices::new(Vec::new(), id, "");
-        let selection = (!id.is_empty())
-            .then(|| IndexPath::new(0))
-            .into_iter()
-            .collect();
-        let menu = cx.new(|cx| ComboboxState::new(items, selection, window, cx).searchable(true));
-        let trigger = menu.focus_handle(cx);
-        let mut was_open = false;
-        cx.observe_in(&menu, window, move |this, menu, w, cx| {
-            if this.form.sync_effort(w, cx) {
-                cx.notify();
-            }
-            let open = menu.focus_handle(cx) != trigger;
-            if open == was_open {
-                return;
-            }
-            was_open = open;
-            if open {
-                this.refresh_models(engine::list_models, w, cx);
-            } else if !menu.read(cx).query(cx).is_empty() {
-                menu.update(cx, |s, cx| s.set_query("", w, cx));
-            }
-        })
-        .detach();
-        Self { menu }
-    }
-
-    pub(super) fn value(&self, cx: &App) -> String {
-        self.menu.read(cx).selected_value().unwrap_or_default()
-    }
-
-    pub(super) fn reset(&self, id: &str, w: &mut Window, cx: &mut App) {
-        self.menu.update(cx, |s, cx| {
-            s.set_items(Choices::new(vec![], id, ""), w, cx);
-            s.set_selected_values(&[id.to_owned()], w, cx);
-        });
-    }
-
-    fn replace_choices(&self, ids: Vec<String>, w: &mut Window, cx: &mut App) {
-        self.menu.update(cx, |s, cx| {
-            let query = s.query(cx);
-            let selected = s.selected_value().unwrap_or_default();
-            s.set_items(Choices::new(ids, &selected, &query), w, cx);
-            s.set_query(query, w, cx);
-            cx.notify();
-        });
-    }
-}
-
-pub(super) struct ModelLookup {
-    draft: Settings,
-    state: Models,
-}
-enum Models {
-    Loading { _task: Task<()> },
-    Ready,
-    Error(String),
-}
-pub(in crate::ui) fn validate_draft_origin(
-    saved: &Settings,
-    draft: &Settings,
-) -> Result<(), String> {
+pub(super) fn validate_draft_origin(saved: &Settings, draft: &Settings) -> Result<(), String> {
     let key = draft.api_key.trim();
     if key.is_empty() || key != saved.api_key.trim() {
         return Ok(());
@@ -182,150 +17,275 @@ pub(in crate::ui) fn validate_draft_origin(
     }
 }
 
-pub(in crate::ui) fn observe_model_inputs(
-    endpoint: &Entity<InputState>,
-    api_key: &Entity<InputState>,
-    window: &mut Window,
-    cx: &mut Context<Translator>,
-) {
-    for input in [endpoint, api_key] {
-        cx.observe_in(input, window, |this, _, w, cx| {
-            this.discard_stale_models(w, cx)
+#[derive(Clone, Copy)]
+pub(super) struct Models {
+    owner: Owner,
+    ids: Signal<Vec<String>>,
+    query: Signal<SharedString>,
+    navigation: Signal<Option<Vec<String>>>,
+    highlighted: Stored<SharedString>,
+    loading: Signal<bool>,
+    error: Signal<Option<String>>,
+    lookup: Stored<Option<Spawned<()>>>,
+}
+
+impl Models {
+    pub(super) fn new() -> Self {
+        Self {
+            owner: Owner::current(),
+            ids: signal(Vec::new()),
+            query: signal(SharedString::default()),
+            navigation: signal(None),
+            highlighted: stored(SharedString::default()),
+            loading: signal(false),
+            error: signal(None),
+            lookup: stored(None),
+        }
+    }
+
+    pub(super) fn reset(self) {
+        if let Some(task) = self.lookup.replace(None) {
+            task.cancel();
+        }
+        self.loading.set(false);
+        self.ids.set(Vec::new());
+        self.error.set(None);
+        self.end_search();
+    }
+
+    fn end_search(self) {
+        self.highlighted.replace(SharedString::default());
+        self.navigation.set(None);
+        self.query.set(SharedString::default());
+    }
+
+    fn search(self, input: &str) {
+        let query = input.trim();
+        if self.query.with(|previous| previous.as_ref() == query) {
+            return;
+        }
+        self.navigation
+            .set(query.is_empty().then(|| self.ids.get()));
+        self.query.set(query.to_owned().into());
+    }
+
+    fn begin_navigation(self) {
+        self.navigation.set(Some(self.ids.get()));
+    }
+
+    fn pending_search(self) -> bool {
+        self.loading.get()
+            && self.navigation.with(Option::is_none)
+            && self.query.with(|q| !q.is_empty())
+    }
+
+    fn refreshing_cache(self) -> bool {
+        self.loading.get()
+            && self
+                .navigation
+                .with(|ids| ids.as_ref().is_some_and(|ids| !ids.is_empty()))
+    }
+
+    fn choices(self, selected: &str) -> Vec<SelectItem> {
+        let query = self.query.get();
+        if self.pending_search() {
+            return vec![SelectItem::new(query.clone(), format!("使用「{query}」"))];
+        }
+        self.ids.with(|ids| {
+            self.navigation.with(|navigation| {
+                let model = |id: &str| SelectItem::new(id.to_owned(), id.to_owned());
+                let mut rows = Vec::new();
+                if let Some(previous) = navigation {
+                    let mut remaining: std::collections::HashSet<_> =
+                        ids.iter().map(String::as_str).collect();
+                    if !selected.is_empty() {
+                        rows.push(model(selected));
+                        remaining.remove(selected);
+                    }
+                    if !query.is_empty() && query.as_ref() != selected {
+                        rows.push(SelectItem::new(query.clone(), format!("使用「{query}」")));
+                        remaining.remove(query.as_ref());
+                    }
+                    let highlighted = self.highlighted.get();
+                    for id in previous {
+                        if remaining.remove(id.as_str()) {
+                            rows.push(model(id));
+                        } else if id == highlighted.as_ref()
+                            && id != selected
+                            && id != query.as_ref()
+                        {
+                            rows.push(SelectItem::new(
+                                id.clone(),
+                                format!("已移除，取消选择 · {id}"),
+                            ));
+                        }
+                    }
+                    for id in ids {
+                        if remaining.remove(id.as_str()) {
+                            rows.push(model(id));
+                        }
+                    }
+                    if self.refreshing_cache() {
+                        let status = if query.is_empty() {
+                            "正在刷新模型列表…".to_owned()
+                        } else {
+                            format!("正在查找「{query}」…")
+                        };
+                        rows.push(SelectItem::new("", status).disabled(true));
+                    }
+                    return rows;
+                }
+                if !selected.is_empty()
+                    && (query.is_empty() || !ids.iter().any(|id| id == selected))
+                {
+                    rows.push(model(selected));
+                }
+                rows.extend(
+                    ids.iter()
+                        .filter(|id| !query.is_empty() || *id != selected)
+                        .map(|id| model(id)),
+                );
+                if !query.is_empty() {
+                    if let Some(index) = rows.iter().position(|row| row.value == query) {
+                        rows[..=index].rotate_right(1);
+                    } else {
+                        rows.push(SelectItem::new("", format!("使用「{query}」")));
+                    }
+                }
+                rows
+            })
         })
-        .detach();
     }
 }
 
-impl Translator {
-    fn current_models(&self, cx: &App) -> Option<&Models> {
-        let lookup = self.form.models.as_ref()?;
-        (self.page == Page::Settings
-            && lookup.draft.provider == self.form.backend
-            && lookup.draft.api_mode == self.form.api_mode(cx)
-            && self.endpoint.read(cx).text() == lookup.draft.endpoint.as_str()
-            && self.api_key.read(cx).text() == lookup.draft.api_key.as_str())
-        .then_some(&lookup.state)
-    }
-
-    pub(super) fn discard_stale_models(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.form.models.is_some() && self.current_models(cx).is_none() {
-            self.form.cancel_models();
-            self.form.model.replace_choices(vec![], w, cx);
-            cx.notify();
-        }
-    }
-
-    fn refresh_models(
-        &mut self,
-        fetch: impl FnOnce(&Settings) -> Result<Vec<String>, String> + Send + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.page != Page::Settings
-            || matches!(self.current_models(cx), Some(Models::Loading { .. }))
-        {
+impl OptionsForm {
+    fn refresh_models(self) {
+        let models = self.models;
+        if models.loading.get() {
             return;
         }
-        let draft = Settings {
-            provider: self.form.backend,
-            endpoint: self.endpoint.read(cx).value().to_string(),
-            api_key: self.api_key.read(cx).value().to_string(),
-            model: self.form.model.value(cx),
-            api_mode: self.form.api_mode(cx),
-            reasoning: self.form.reasoning(),
-            effort: self.form.effort(cx),
-        };
-        let state = match self.check_origin(&draft) {
-            Err(error) => Models::Error(error),
-            Ok(()) => {
-                let settings = draft.clone();
-                let worker = cx.background_spawn(async move { fetch(&settings) });
-                let task = cx.spawn_in(window, async move |this, cx| {
-                    let result = worker.await;
-                    _ = this.update_in(cx, |this, w, cx| {
-                        if matches!(this.current_models(cx), Some(Models::Loading { .. })) {
-                            this.finish_models(result, w, cx);
-                        }
-                    });
-                });
-                Models::Loading { _task: task }
-            }
-        };
-        self.form.models = Some(ModelLookup { draft, state });
-        cx.notify();
-    }
-
-    fn finish_models(
-        &mut self,
-        result: Result<Vec<String>, String>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let state = match result {
-            Ok(ids) if !ids.is_empty() => {
-                self.form.model.replace_choices(ids, w, cx);
-                Models::Ready
-            }
-            Ok(_) => {
-                self.form.model.replace_choices(vec![], w, cx);
-                Models::Error("未找到适合翻译的模型，可输入自定义名称。".into())
-            }
-            Err(error) => Models::Error(error),
-        };
-        if let Some(lookup) = &mut self.form.models {
-            lookup.state = state;
+        let settings = self.draft();
+        if let Err(error) = self.app.check_origin(&settings) {
+            models.error.set(Some(error));
+            return;
         }
-        cx.notify();
+        models.loading.set(true);
+        models.error.set(None);
+        let lookup = models.owner.run(|| {
+            spawn(async move {
+                let result = engine::fetch_models(&settings).await;
+                batch(|| {
+                    models.loading.set(false);
+                    match result {
+                        Ok(ids) if !ids.is_empty() => models.ids.set(ids),
+                        Ok(_) => {
+                            models.ids.set(Vec::new());
+                            models
+                                .error
+                                .set(Some("未找到适合翻译的模型，可输入自定义名称。".into()));
+                        }
+                        Err(error) => models.error.set(Some(error)),
+                    }
+                });
+            })
+        });
+        models.lookup.replace(Some(lookup));
     }
 
-    pub(super) fn render_models(&self, cx: &mut Context<Self>) -> Div {
-        let menu = Combobox::new(&self.form.model.menu)
-            .w_full()
-            .placeholder("选择或输入模型名")
-            .search_placeholder("搜索或输入模型名")
-            .menu_max_h(px(220.))
-            .focus_ring(false);
-        let menu = match self.current_models(cx) {
-            Some(Models::Loading { .. }) => menu.footer(|_, cx| {
-                Label::new("正在获取模型…")
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-            }),
-            Some(Models::Error(error)) => {
-                let error = error.clone();
-                menu.footer(move |_, cx| {
-                    Label::new(error.clone())
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                })
+    pub(super) fn model_field(self) -> View {
+        let models = self.models;
+        effect(move || {
+            if models.pending_search() {
+                for key in ["up", "down", "pageup", "pagedown"] {
+                    on_key_with(
+                        key,
+                        KeyOptions {
+                            when: nsh_core::keymap::When::Always,
+                            over_focused: nsh_core::keymap::OverFocused::Always,
+                            ..Default::default()
+                        },
+                        move |_| models.begin_navigation(),
+                    );
+                }
             }
-            _ => menu,
-        };
-        let loading = matches!(self.current_models(cx), Some(Models::Loading { .. }));
-        field(
+        });
+        let current = move || self.connection.with(|s| s.model.clone());
+        let menu = select_control(
+            "model-picker",
             "模型",
-            h_flex()
-                .size_full()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .id("model-picker")
-                        .test_support()
-                        .aria_label("模型")
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(menu),
-                )
-                .child(
-                    icon_button("refresh-models", IconName::RotateCw, "刷新模型列表")
-                        .disabled(loading)
-                        .loading(loading)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.refresh_models(engine::list_models, window, cx)
-                        })),
-                ),
+            current,
+            move |key| {
+                let query = models.query.get();
+                let next = if key.is_empty() { query.as_ref() } else { key };
+                if next != query.as_ref() && !models.ids.with(|ids| ids.iter().any(|id| id == next))
+                {
+                    return;
+                }
+                self.connection.update(|s| {
+                    if s.model != next {
+                        s.effort = None;
+                        s.model = next.to_owned();
+                    }
+                });
+                self.sync_effort();
+            },
+            move || current().into(),
+            PickerLayout::Field,
         )
+        .items(move || self.connection.with(|s| models.choices(&s.model)))
+        .item_class(format!("group {ITEM}"))
+        .render_item(move |item| {
+            let id = item.value.clone();
+            row()
+                .w_full()
+                .gap(px(6.))
+                .child(control_text(item.title.clone()).flex_1().truncate())
+                .child(
+                    view()
+                        .app_class(Some("hidden group-focus:flex".into()))
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            if bounds.size.width > px(0.) {
+                                models.highlighted.replace(id.clone());
+                            }
+                        })
+                        .child(text("Enter").text_size(px(11.)).text_color(muted)),
+                )
+        })
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .placement(Placement::Top)
+        .searchable(true)
+        .search_placeholder("搜索或输入模型名")
+        .search_accessibility_label("搜索或输入模型名")
+        .query(move || Some(models.query.get()))
+        .on_open(move || {
+            models.begin_navigation();
+            self.refresh_models();
+        })
+        .on_close(move || models.end_search())
+        .on_query_change(move |query: &SharedString| models.search(query));
+        let selector = field(
+            "模型",
+            row().size_full().gap(px(6.)).child(menu).child(
+                icon_button(
+                    "refresh-models",
+                    IconName::RotateCw,
+                    "刷新模型列表",
+                    move || self.refresh_models(),
+                )
+                .disabled(models.loading),
+            ),
+        );
+        view().gap(px(6.)).child(selector).child(dynamic(move || {
+            if models.loading.get() && !models.refreshing_cache() {
+                Some(text("正在获取模型…").text_color(muted).text_size(px(12.)))
+            } else {
+                models
+                    .error
+                    .get()
+                    .map(|error| text(error).text_color(danger).text_size(px(12.)))
+            }
+        }))
     }
 }

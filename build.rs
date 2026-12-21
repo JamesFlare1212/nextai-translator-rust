@@ -15,6 +15,8 @@ fn main() {
         );
         println!("cargo:rerun-if-changed=docs/glotlid-LICENSE.txt");
         println!("cargo:rerun-if-changed=docs/fasttext-LICENSE.txt");
+        println!("cargo:rerun-if-changed=docs/gpui-component-LICENSE.txt");
+        println!("cargo:rerun-if-changed=docs/ui-NOTICES.txt");
         println!("cargo:rerun-if-changed=assets/app.rc");
         println!("cargo:rerun-if-changed=assets/nextai.ico");
         embed_resource::compile("assets/app.rc", embed_resource::NONE)

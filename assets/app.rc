@@ -2,6 +2,8 @@
 101 RCDATA "assets/model_v4.ftz"
 102 RCDATA "docs/glotlid-LICENSE.txt"
 103 RCDATA "docs/fasttext-LICENSE.txt"
+104 RCDATA "docs/gpui-component-LICENSE.txt"
+105 RCDATA "docs/ui-NOTICES.txt"
 
 1 VERSIONINFO
 FILEOS 0x40004

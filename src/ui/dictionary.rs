@@ -1,11 +1,36 @@
-pub(super) fn html(markdown: &str) -> String {
+fn options() -> comrak::Options<'static> {
     let mut options = comrak::Options::default();
     options.extension.cjk_friendly_emphasis = true;
     options.extension.table = true;
     options.extension.strikethrough = true;
     options.render.hardbreaks = true;
     options.render.escape = true;
-    comrak::markdown_to_html(markdown, &options)
+    options
+}
+
+pub(super) fn html(markdown: &str) -> String {
+    comrak::markdown_to_html(markdown, &options())
+}
+
+pub(super) fn preview(markdown: &str) -> String {
+    use comrak::nodes::NodeValue;
+
+    let arena = comrak::Arena::new();
+    let excerpt: String = markdown.chars().take(256).collect();
+    let document = comrak::parse_document(&arena, &excerpt, &options());
+    let mut preview = String::new();
+    for block in document.descendants().filter(|node| {
+        matches!(
+            node.data().value,
+            NodeValue::Paragraph | NodeValue::Heading(_) | NodeValue::TableCell
+        )
+    }) {
+        if !preview.is_empty() {
+            preview.push_str(" · ");
+        }
+        block.collect_text_append(&mut preview);
+    }
+    if preview.is_empty() { excerpt } else { preview }
 }
 
 #[cfg(test)]

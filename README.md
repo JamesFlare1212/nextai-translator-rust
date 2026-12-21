@@ -1,8 +1,8 @@
 # NextAI Translator · Windows
 
-用 Rust 和 [GPUI Kit](https://github.com/longbridge/gpui-kit) 重写的 [NextAI Translator](https://github.com/nextai-translator/nextai-translator) 桌面翻译器。无需 WebView 或浏览器，不内置翻译大模型或 API 密钥，也不含浏览器插件、OCR、TTS 或划词监听。
+用纯 Rust 和 [Native Shell（NSH）](https://github.com/longbridge/nsh) 编写的 [NextAI Translator](https://github.com/nextai-translator/nextai-translator) 桌面翻译器，由 GPUI Fast 渲染。无需 JavaScript 运行时、WebView 或浏览器，不内置翻译大模型或 API 密钥，也不含浏览器插件、OCR、TTS 或划词监听。
 
-![Windows 实机翻译窗口](docs/translator-dark.png)
+![Windows 上的 NSH 翻译窗口，GPUI 离屏渲染，使用本地模拟译文](docs/translator-dark.png)
 
 ## 安装与更新
 
@@ -85,4 +85,4 @@ cargo test --locked --release --target x86_64-pc-windows-msvc new_api_gpt_6_luna
 
 本地语言识别使用 [GlotLID v4 量化权重](https://huggingface.co/cis-lmu/glotlid/tree/e9592e0a9bc3b6f2a946de94faaa188d1dd6f522)（[Apache-2.0 及附加声明](docs/glotlid-LICENSE.txt)）与 [fasttext 0.8.1](https://docs.rs/fasttext/0.8.1/)（[许可](docs/fasttext-LICENSE.txt)）。
 
-项目通过 GPUI Kit 的 `gpui-pre` 特性使用官方 `gpui`，UI 组件由 Cargo 从 crates.io 获取。
+翻译、设置和历史页使用 NSH 的 Rust 组件。`nsh-platform-gpui` 和 [GPUI Kit](https://github.com/longbridge/gpui-kit) 共用 [GPUI Fast](https://github.com/longbridge/gpui-fast)，窗口和标题栏由 GPUI Kit 提供。依赖由 Cargo 从 crates.io 获取，无需 NSH CLI 或前端构建工具。参见[界面依赖和图标声明](docs/ui-NOTICES.txt)及 [Apache 2.0 许可](docs/gpui-component-LICENSE.txt)。

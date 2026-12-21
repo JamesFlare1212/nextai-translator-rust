@@ -293,19 +293,22 @@ fn client(url: &Url) -> Result<Client, String> {
     builder.build().map_err(|_| "无法初始化网络连接。".into())
 }
 
-pub fn list_models(settings: &Settings) -> Result<Vec<String>, String> {
+pub async fn fetch_models(settings: &Settings) -> Result<Vec<String>, String> {
     let url = api_base(settings)?;
-    let runtime = network_runtime()?;
-    let result = runtime.block_on(async {
-        let mut recovery = Recovery::None;
-        match catalog::list(settings, &url, &mut recovery).await {
-            Err(_) if recovery == Recovery::Interrupted => {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                catalog::list(settings, &url, &mut Recovery::None).await
-            }
-            result => result,
+    let mut recovery = Recovery::None;
+    match catalog::list(settings, &url, &mut recovery).await {
+        Err(_) if recovery == Recovery::Interrupted => {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            catalog::list(settings, &url, &mut Recovery::None).await
         }
-    });
+        result => result,
+    }
+}
+
+#[cfg(test)]
+pub fn list_models(settings: &Settings) -> Result<Vec<String>, String> {
+    let runtime = network_runtime()?;
+    let result = runtime.block_on(fetch_models(settings));
     runtime.shutdown_background();
     result
 }
