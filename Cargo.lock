@@ -4955,10 +4955,11 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nextai-translator"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "async-channel",
  "async-stream",
+ "caseless",
  "comrak",
  "digest-io",
  "embed-resource",
@@ -4987,6 +4988,8 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
+ "unicode-normalization",
+ "unicode-segmentation",
  "utf-8",
  "windows-sys 0.101.0",
 ]

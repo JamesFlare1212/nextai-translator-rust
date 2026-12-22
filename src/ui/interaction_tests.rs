@@ -316,6 +316,83 @@ fn dictionary_markup_is_rendered_but_full_copy_keeps_the_source() {
     assert!(w.screen().texts().join("").contains("**粗体**"));
 }
 
+fn streaming_dictionary() -> Window {
+    let mut w = open();
+    w.run(|app| {
+        app.input.set("light".into());
+        app.request.set(Some(Request {
+            source: ENGLISH,
+            target: CHINESE,
+            detected: Some(ENGLISH),
+            text: "light".into(),
+        }));
+        app.status.set(Status::Running);
+        app.output.set(dictionary::SAMPLE.into());
+    });
+    w.wait_for("dictionary-entry").unwrap();
+    w
+}
+
+#[test]
+fn dictionary_entry_formats_after_streaming_and_copies_the_original_markdown() {
+    let mut w = streaming_dictionary();
+    assert!(w.screen().texts().join("").contains("原形：light"));
+    w.run(|app| app.status.set(Status::Done));
+    let text = w.screen().texts().join("");
+    assert!(!text.contains("原形：light"), "{text}");
+    for label in [
+        "light",
+        "/laɪt/",
+        "英语",
+        "名词",
+        "点燃；照亮",
+        "带一件薄外套。",
+        "词源",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    w.scroll("result-scroll", px(600.)).unwrap();
+    w.press("copy-target").unwrap();
+    assert_eq!(w.screen().clipboard(), Some(dictionary::SAMPLE));
+    restore(&mut w, "Keep the stars.", "保留 **星号**。");
+    w.wait_for("translation").unwrap();
+    restore(&mut w, "light", dictionary::SAMPLE);
+    assert!(!w.screen().texts().join("").contains("原形：light"));
+    w.wait_for("dictionary-entry").unwrap();
+}
+
+#[test]
+fn selecting_streamed_dictionary_text_prevents_reflow_on_completion() {
+    let mut w = streaming_dictionary();
+    w.drag("text:/原形/", point(px(-230.), px(32.)), Default::default())
+        .unwrap();
+    assert!(w.run(|app| app.reading_stream.get()));
+    w.run(|app| app.status.set(Status::Done));
+    assert!(w.screen().texts().join("").contains("原形：light"));
+}
+
+#[test]
+fn finishing_does_not_reformat_a_dictionary_being_read() {
+    let mut w = streaming_dictionary();
+    let top = |w: &Window| {
+        w.screen()
+            .layout("dictionary-entry")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .top()
+    };
+    let initial = top(&w);
+    w.scroll("result-scroll", px(80.)).unwrap();
+    let scrolled = top(&w);
+    assert!(scrolled < initial);
+    w.run(|app| app.status.set(Status::Done));
+    assert_eq!(top(&w), scrolled);
+    assert!(w.screen().texts().join("").contains("原形：light"));
+    restore(&mut w, "light", dictionary::SAMPLE);
+    assert!(!w.screen().texts().join("").contains("原形：light"));
+}
+
 #[test]
 fn restoring_another_translation_resets_scroll_but_returning_preserves_it() {
     let mut w = open();

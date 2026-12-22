@@ -14,7 +14,7 @@
 
 1. 按 `Ctrl+,` 打开设置，填写 API 密钥，选择协议和模型并保存。自定义渠道的默认服务为 `https://api.openai.com`，默认模型为 `gpt-6-luna`。
 2. 输入原文，按 **Enter** 翻译，**Shift+Enter** 换行。输入停顿后在本地预览语言方向，提交时重新确认（检测最多取前 4,096 个字符）。默认译成设定的目标语言；原文与目标语言相同时反向翻译。手动选择语言优先。
-3. 译文流式显示，可停止、重试或交换方向。单词释义用 [Comrak](https://github.com/kivikakk/comrak) 排版 Markdown，整段复制保留模型返回的文本。拖动分隔线可调整编辑区，右下角可恢复或清空历史。
+3. 译文流式显示，可停止、重试或交换方向。单词释义用 [Comrak](https://github.com/kivikakk/comrak) 解析 Markdown，结构可识别的词条会突出词头、音标和词性，分组展示例句和词源。整段复制和历史记录保留模型返回的原始文本。拖动分隔线可调整编辑区，右下角可恢复或清空历史。
 
 ### 语言与模型设置
 
@@ -75,6 +75,12 @@ cargo test --locked --release --all-targets --target x86_64-pc-windows-msvc
 
 ```powershell
 cargo test --locked --release --target x86_64-pc-windows-msvc new_api_gpt_6_luna -- --ignored
+```
+
+可用同一密钥文件单独运行词典实网回归。测试会为四个英语变形词请求词条并消耗 API 额度，常规测试和 CI 默认不运行此项。
+
+```powershell
+cargo test --locked --release --target x86_64-pc-windows-msvc -- --ignored --exact ui::dictionary::tests::live_dictionary_inflections
 ```
 
 [GitHub Actions](.github/workflows/windows.yml) 运行常规检查并验证安装与卸载。PR 不使用密钥；默认分支的非发布推送或手动 CI 另用仓库 Secret `NEW_API_KEY` 运行实网测试。实机布局和协议检查见 [Windows x64 验收标准](docs/verification.md)。发布时同步更新 `Cargo.toml` 和 `Cargo.lock` 的版本号，再推送对应的稳定版标签，例如 `v0.1.10`。

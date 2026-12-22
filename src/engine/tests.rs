@@ -581,6 +581,68 @@ fn invalid_utf8_in_sse_preserves_prior_events_and_stops_without_replay() {
 }
 
 #[test]
+fn dictionary_prompt_uses_the_target_layout_only_for_candidate_words() {
+    let bilingual = translation_prompt("English", "Simplified Chinese", "rivers");
+    assert!(
+        bilingual
+            .contains("**原形**：{lemma}\n**语言**：{source language}\n**音标**：{IPA of lemma}")
+    );
+    assert!(bilingual.contains("**释义**\n\n1. **{part of speech only}**：{meaning}"));
+    assert!(bilingual.contains("**例句**\n\n1. {sentence 1}\n   {translation 1}\n2. {sentence 2}"));
+    assert!(bilingual.ends_with("**词源**：{etymology}"));
+    assert!(bilingual.contains("**释义（建议拼写：{correct spelling}）**"));
+    assert!(!bilingual.contains("Return only the translation without explanation."));
+    assert!(bilingual.contains("single inflected form"));
+    assert!(bilingual.contains("greeting"));
+    assert!(!bilingual.contains("rivers"));
+    let mono = translation_prompt("English", "English", "rivers");
+    assert!(mono.contains("**Senses ({typo} → {correct spelling})**"));
+    assert!(mono.contains("**Examples**\n\n1. {sentence 1}\n2. {sentence 2}\n3. {sentence 3}"));
+    assert!(!mono.contains("{translation"));
+    let sentence = translation_prompt("Auto", "Simplified Chinese", "Two rivers flow here.");
+    assert!(sentence.ends_with("Return only the translation without explanation."));
+    assert!(!sentence.contains("**原形**"));
+    assert!(!sentence.contains("dictionary entry"));
+}
+
+#[test]
+fn mandarin_entry_uses_citation_tones_for_ipa() {
+    for source in ["Simplified Chinese", "Traditional Chinese", "Auto"] {
+        let prompt = translation_prompt(source, "English", "猫");
+        assert!(prompt.contains("**IPA**: {IPA of lemma}"));
+        assert!(prompt.contains("ā → ˥ (level)"));
+        assert!(prompt.contains("à → ˥˩ (falling)"));
+    }
+    assert!(!translation_prompt("English", "Simplified Chinese", "cat").contains("ā → ˥"));
+}
+
+#[test]
+fn dictionary_prompt_distinguishes_inflections_from_spelling_errors() {
+    for (source, target) in [
+        ("Auto", "Japanese"),
+        ("English", "English"),
+        ("English", "Simplified Chinese"),
+    ] {
+        let prompt = translation_prompt(source, target, "walked");
+        for rule in [
+            "dictionary headword",
+            "singular noun",
+            "base verb",
+            "including irregular forms",
+            "IPA of the headword",
+            "only senses and parts of speech that the submitted form can express",
+            "inflection note in the first meaning",
+            "valid inflection is never a spelling error",
+        ] {
+            assert!(prompt.contains(rule), "{rule}");
+        }
+        for word in ["went", "children", "rivers", "ligth"] {
+            assert_eq!(prompt, translation_prompt(source, target, word));
+        }
+    }
+}
+
+#[test]
 fn keyless_model_streams_and_receives_dictionary_instructions_for_one_word() {
     let mut server = mockito::Server::new();
     let mut settings = mock_settings(&server);
@@ -597,11 +659,14 @@ fn keyless_model_streams_and_receives_dictionary_instructions_for_one_word() {
                 && [
                     "English into Chinese",
                     "dictionary entry in Chinese",
-                    "**Label**: value",
-                    "original form",
-                    "parts of speech",
+                    "**原形**：{lemma}",
+                    "IPA of the headword",
+                    "**释义**\n\n1. **{part of speech only}**：{meaning}",
+                    "**例句**\n\n1. {sentence 1}\n   {translation 1}",
+                    "3. {sentence 3}\n   {translation 3}\n\n**词源**：{etymology}",
+                    "numbered list",
                     "three bilingual example sentences",
-                    "etymology",
+                    "Bold the word",
                 ]
                 .iter()
                 .all(|expected| prompt.contains(expected))

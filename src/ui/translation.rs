@@ -1,7 +1,6 @@
 use super::*;
 use nsh_base::{
-    OpenChangeReason, ScrollbarLook, ScrollbarMode, ScrollbarTheme, resizable_panel,
-    text_view::text_view, v_resizable,
+    OpenChangeReason, ScrollbarLook, ScrollbarMode, ScrollbarTheme, resizable_panel, v_resizable,
 };
 use nsh_core::time::now;
 use tokio::sync::watch;
@@ -49,6 +48,7 @@ fn editor_scrollbar() -> ScrollbarTheme {
 impl Translator {
     pub(super) fn reset(self) {
         self.cancel_preview();
+        self.reading_stream.replace(false);
         self.translation.replace(None);
         self.status.set(Status::Idle);
         self.output.set(String::new());
@@ -572,16 +572,7 @@ impl Translator {
                 self.request
                     .with(|r| r.as_ref().is_some_and(|r| engine::possible_word(&r.text)))
             },
-            move || {
-                text_view()
-                    .test_id("dictionary-entry")
-                    .html(move || Some(self.output.with(|s| dictionary::html(s).into())))
-                    .context_menu(vec![])
-                    .render_image(|_| view())
-                    .selectable(true)
-                    .text_size(move || px(font()))
-                    .line_height(move || px(font() * 1.55))
-            },
+            move || dictionary::entry(self),
         )
         .otherwise(move || {
             text(move || SharedString::from(self.output.get()))
@@ -604,6 +595,11 @@ impl Translator {
         scroll()
             .test_id("result-scroll")
             .element_ref(&self.result_scroll)
+            .on_scroll(move |event: &ScrollEvent| {
+                if event.offset.y > px(0.) && self.status.with(Status::is_running) {
+                    self.reading_stream.replace(true);
+                }
+            })
             .flex_1()
             .min_h(px(0.))
             .child(

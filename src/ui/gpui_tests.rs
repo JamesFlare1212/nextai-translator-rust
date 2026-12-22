@@ -351,6 +351,49 @@ fn source_viewport_keeps_the_last_line_visible() {
 }
 
 #[test]
+fn dictionary_history_shows_four_sense_labels_in_the_minimum_window() {
+    isolated_profile(|| {
+        crate::history::record(crate::history::Entry {
+            original: "light".into(),
+            translated: super::dictionary::SAMPLE.into(),
+            source: super::ENGLISH.into(),
+            target: super::CHINESE.into(),
+        })
+        .unwrap();
+        let (mut cx, handle) = open_window("http://127.0.0.1:1".into());
+        click(&mut cx, handle, 513., 579.);
+        wait_for_editor(&mut cx, handle, false);
+        click(&mut cx, handle, 498., 118.);
+        wait_for_editor(&mut cx, handle, true);
+        render_until(&mut cx, handle, |cx| {
+            let image = cx.capture_screenshot(handle).unwrap();
+            let mut labels = 0;
+            let mut height = 0;
+            for y in 585..837 {
+                let tinted = (55..130)
+                    .filter(|&x| {
+                        let [_, g, b, _] = image.get_pixel(x, y).0;
+                        b.saturating_sub(g) > 12
+                    })
+                    .count();
+                if tinted >= 45 {
+                    height += 1;
+                } else {
+                    if height >= 22 {
+                        labels += 1;
+                    }
+                    height = 0;
+                }
+            }
+            labels == 4
+        });
+        cx.update_window(handle, |_, w, _| w.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    });
+}
+
+#[test]
 fn model_click_opens_list_and_pasting_a_longer_name_preserves_its_prefix() {
     isolated_profile(|| {
         let mut server = mockito::Server::new();
