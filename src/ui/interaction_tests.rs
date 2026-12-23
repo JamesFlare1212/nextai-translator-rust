@@ -12,6 +12,8 @@ use std::{
     time::SystemTime,
 };
 
+const PIXEL_RATIO: f32 = 1.5;
+
 type Step = Box<dyn FnOnce(Translator) + Send>;
 
 #[component]
@@ -61,7 +63,7 @@ impl Window {
         config.clock = Clock::manual(SystemTime::now());
         config.environment.os = Os::Windows;
         config.environment.idiom = Idiom::Desktop;
-        config.environment.pixel_ratio = 1.5;
+        config.environment.pixel_ratio = PIXEL_RATIO;
         let mut driver = Headless::start(config).unwrap();
         driver.first_render().unwrap();
         driver.wait_for("editor").unwrap();
@@ -257,7 +259,7 @@ fn theme_switch_keeps_the_focus_cue_on_the_existing_border() {
         w.set_environment("theme", move |e| e.color_scheme = scheme)
             .unwrap();
         let editor = w.screen().view_style("editor").unwrap().unwrap();
-        assert_eq!(editor.border_widths, [px(1.); 4]);
+        assert_eq!(editor.border_widths, [px(1. / PIXEL_RATIO); 4]);
         assert_eq!(editor.corner_radii, [px(8.); 4]);
         colors.push(editor.border_colors[0]);
     }
