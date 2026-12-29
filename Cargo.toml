@@ -19,7 +19,7 @@ comrak = { version = "1.3", default-features = false }
 caseless = "0.2"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
-gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
 nsh-platform-gpui = { version = "=0.11.1", default-features = false, features = ["svg"] }
 nsh-core = { version = "=0.11.1", default-features = false }
 nsh-base = { version = "=0.11.1", default-features = false }
@@ -47,7 +47,7 @@ windows-sys = { version = "0.101", features = [
 [target.'cfg(windows)'.dev-dependencies]
 tokio-tungstenite = "0.30"
 mockito = "1.7"
-gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-fast", "test-support", "component", "assets"] }
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-fast", "test-support", "component", "assets"] }
 nsh-testing = { version = "=0.11.1", default-features = false }
 nsh-engine = { version = "=0.11.1", default-features = false }
 
