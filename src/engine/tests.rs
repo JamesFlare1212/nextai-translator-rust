@@ -277,7 +277,7 @@ fn ws_events(
     events: Vec<Value>,
     check: impl FnOnce(Value) + Send + 'static,
 ) -> (Settings, JoinHandle<()>) {
-    use tokio_tungstenite::tungstenite::{
+    use rig_tungstenite::tokio_tungstenite::tungstenite::{
         Message, accept_hdr,
         handshake::server::{Request, Response},
     };
@@ -334,7 +334,7 @@ fn websocket_responses_upgrade_streams_and_finishes() {
 }
 
 fn ws_failure(events: Vec<String>) -> (String, String) {
-    use tokio_tungstenite::tungstenite::{Message, accept};
+    use rig_tungstenite::tokio_tungstenite::tungstenite::{Message, accept};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let settings = Settings {
